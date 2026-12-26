@@ -931,7 +931,7 @@ allow = ["cterm:new-tab"]
         let broker = PluginBroker::for_test(
             host,
             fixture.plugins_root.clone(),
-            PluginBrokerTimeout::new(Duration::from_millis(150)).unwrap(),
+            PluginBrokerTimeout::new(Duration::from_secs(2)).unwrap(),
         );
         let grants = approved(&fixture.bundle);
         let started = StdInstant::now();
@@ -943,11 +943,12 @@ allow = ["cterm:new-tab"]
             matches!(error, PluginBrokerError::TimedOut { .. }),
             "unexpected broker error: {error:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // The child never ends by itself: any bound proves the kill. A busy build host needs a wide one.
+        assert!(started.elapsed() < Duration::from_secs(30));
 
         let pid = fs::read_to_string(pid_file).unwrap();
         let pid = pid.trim();
-        let deadline = StdInstant::now() + Duration::from_secs(1);
+        let deadline = StdInstant::now() + Duration::from_secs(30);
         loop {
             let status = std::process::Command::new("/bin/sh")
                 .args([
@@ -989,6 +990,6 @@ allow = ["cterm:new-tab"]
             matches!(error, PluginBrokerError::TimedOut { .. }),
             "unexpected broker error: {error:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 }

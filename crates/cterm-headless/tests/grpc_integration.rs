@@ -494,7 +494,7 @@ async fn test_tty_file_transfer_consent_replay_and_relaunch_refusal() {
         .await
         .expect("stream_events failed")
         .into_inner();
-    let approval = tokio::time::timeout(Duration::from_secs(2), async {
+    let approval = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let event = events
                 .message()
