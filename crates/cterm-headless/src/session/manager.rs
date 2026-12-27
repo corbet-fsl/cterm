@@ -395,7 +395,7 @@ impl SessionManager {
         #[cfg(not(unix))]
         let sig = signal.unwrap_or(15); // SIGTERM
 
-        let _ = session.send_signal(sig);
+        session.terminate_and_reap(sig);
         // A spawned cleanup is not cancelled when the requesting gRPC future
         // disconnects. The draining marker is removed only after staging and
         // the actor queue are fully gone.
@@ -797,5 +797,78 @@ mod tests {
         assert_eq!(cleaned, 0);
 
         manager.destroy_session(&session.id, None).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_reaped(pid: i32) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let ret = unsafe { libc::kill(pid, 0) };
+                if ret == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child process was not reaped (still exists or zombie)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn destroy_session_reaps_local_child_without_zombie() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_session(
+                80,
+                24,
+                Some("/bin/sh".to_string()),
+                vec!["-c".to_string(), "sleep 30".to_string()],
+                None,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let pid = session.child_pid().expect("local session must have child pid");
+        assert!(pid > 0);
+
+        manager.destroy_session(&session.id, None).await.unwrap();
+        wait_for_pid_reaped(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn natural_exit_reaps_local_child_without_zombie() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_session(
+                80,
+                24,
+                Some("/bin/sh".to_string()),
+                vec!["-c".to_string(), "exit 0".to_string()],
+                None,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let pid = session.child_pid().expect("local session must have child pid");
+        assert!(pid > 0);
+
+        wait_for_pid_reaped(pid).await;
+        assert!(!session.is_running());
+    }
+
+    #[tokio::test]
+    async fn exited_ssh_session_is_reported_dead_and_cleaned_up() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_ssh_session(80, 24, cterm_core::SshConfig::default())
+            .unwrap();
+        session.terminate_and_reap(15);
+        assert!(!session.is_running());
+        assert_eq!(manager.cleanup_dead_sessions(), 1);
+        assert_eq!(manager.session_count(), 0);
     }
 }

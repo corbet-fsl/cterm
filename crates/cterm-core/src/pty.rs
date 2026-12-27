@@ -238,8 +238,38 @@ mod unix {
                     self.exit_status = Some(128 + libc::WTERMSIG(status));
                 }
                 false
+            } else if ret < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                self.exit_status = Some(-1);
+                false
             } else {
                 true
+            }
+        }
+
+        /// Reap the child if it has already exited, or detach its PID so an
+        /// off-thread reaper can call `waitpid(pid, ..., 0)` without racing
+        /// `Drop` (which skips signaling/waiting once `exit_status` is set).
+        pub fn take_unreaped_pid(&mut self) -> Option<i32> {
+            if self.exit_status.is_some() || self.child_pid <= 0 {
+                return None;
+            }
+            let mut status: libc::c_int = 0;
+            let ret = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
+            if ret == self.child_pid {
+                self.exit_status = Some(if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else if libc::WIFSIGNALED(status) {
+                    128 + libc::WTERMSIG(status)
+                } else {
+                    -1
+                });
+                None
+            } else if ret < 0 {
+                self.exit_status = Some(-1);
+                None
+            } else {
+                self.exit_status = Some(-1);
+                Some(self.child_pid)
             }
         }
 
@@ -616,8 +646,14 @@ mod unix {
 
     impl Drop for LocalPty {
         fn drop(&mut self) {
-            // Send SIGHUP to the child process
-            let _ = self.send_signal(libc::SIGHUP);
+            if self.exit_status.is_none() && self.child_pid > 0 {
+                // Send SIGHUP to the child process and reap if already exited.
+                let _ = self.send_signal(libc::SIGHUP);
+                let mut status: libc::c_int = 0;
+                unsafe {
+                    libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+                }
+            }
             // Note: We don't close master_fd here because File will do it
         }
     }
@@ -1305,6 +1341,28 @@ impl Pty {
         match &mut self.backend {
             Backend::Local(p) => p.try_wait(),
             Backend::Ssh(p) => p.try_wait(),
+        }
+    }
+
+    /// Reap a local child if already exited, or transfer its PID out for an
+    /// off-thread blocking `waitpid` so `Drop` will not signal a reused PID.
+    #[cfg(unix)]
+    pub fn take_unreaped_pid(&mut self) -> Option<i32> {
+        match &mut self.backend {
+            Backend::Local(p) => p.take_unreaped_pid(),
+            Backend::Ssh(_) => None,
+        }
+    }
+
+    /// Stop `-L` forwards and return a handle to close an SSH channel
+    /// off-thread. Returns `None` for local PTYs.
+    pub fn take_ssh_closer(&self) -> Option<crate::ssh::SshPtyWriter> {
+        match &self.backend {
+            Backend::Local(_) => None,
+            Backend::Ssh(p) => {
+                p.stop_forwards();
+                Some(p.try_clone_writer())
+            }
         }
     }
 

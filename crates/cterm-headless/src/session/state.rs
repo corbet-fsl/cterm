@@ -19,6 +19,22 @@ use super::transfer_policy::DaemonTransferContext;
 use super::transfer_policy::SharedTransferContext;
 use super::tty_transfer::TtyTransferController;
 
+/// Reap a detached local child PID on a blocking thread so it never leaves a
+/// `<defunct>` zombie or stalls a Tokio worker.
+#[cfg(unix)]
+fn spawn_reap_pid(pid: i32) {
+    tokio::task::spawn_blocking(move || {
+        let mut status: libc::c_int = 0;
+        loop {
+            let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+    });
+}
+
 /// Output chunk with timestamp
 #[derive(Clone, Debug)]
 pub struct OutputData {
@@ -152,6 +168,11 @@ pub struct SessionState {
     /// yet). Keeps the session from being reaped as "dead" during connect.
     connecting: std::sync::atomic::AtomicBool,
 
+    /// True once the session has exited (reader EOF, connect failure, or
+    /// explicit destroy). Stops liveness checks from returning `true` for SSH
+    /// sessions whose channel stream was moved into the reader task.
+    exited: AtomicBool,
+
     /// Broadcast of interactive SSH prompts (host key / password / passphrase)
     /// raised during connect; consumed by `StreamEvents` and surfaced to the UI.
     prompt_tx: broadcast::Sender<crate::proto::SessionPromptEvent>,
@@ -265,6 +286,7 @@ impl SessionState {
             session_name: RwLock::new(None),
             alerted: std::sync::atomic::AtomicBool::new(false),
             connecting: std::sync::atomic::AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             prompt_tx: broadcast::channel(16).0,
             prompt_registry: parking_lot::Mutex::new(HashMap::new()),
             prompt_counter: AtomicU64::new(0),
@@ -312,6 +334,7 @@ impl SessionState {
             session_name: RwLock::new(None),
             alerted: std::sync::atomic::AtomicBool::new(false),
             connecting: std::sync::atomic::AtomicBool::new(true),
+            exited: AtomicBool::new(false),
             prompt_tx,
             prompt_registry: parking_lot::Mutex::new(HashMap::new()),
             prompt_counter: AtomicU64::new(0),
@@ -356,6 +379,15 @@ impl SessionState {
 
             match result {
                 Ok(Ok(pty)) => {
+                    if state.exited.load(Ordering::Acquire) {
+                        if let Some(closer) = pty.take_ssh_closer() {
+                            drop(pty);
+                            tokio::task::spawn_blocking(move || {
+                                let _ = closer.close_channel();
+                            });
+                        }
+                        return;
+                    }
                     if state.pty_writer.get().is_none() {
                         if let Some(writer) = pty.try_clone_writer() {
                             let _ = state
@@ -369,6 +401,7 @@ impl SessionState {
                     }
                 }
                 Ok(Err(e)) => {
+                    state.exited.store(true, Ordering::Release);
                     log::warn!("SSH connect failed for {}: {}", state.id, e);
                     state
                         .process_output(format!("\r\nSSH connection failed: {e}\r\n").as_bytes())
@@ -376,6 +409,7 @@ impl SessionState {
                     state.broadcast_event(TerminalEvent::ProcessExited(1));
                 }
                 Err(e) => {
+                    state.exited.store(true, Ordering::Release);
                     log::error!("SSH connect task panicked for {}: {}", state.id, e);
                     state.broadcast_event(TerminalEvent::ProcessExited(1));
                 }
@@ -663,6 +697,7 @@ impl SessionState {
             session_name: RwLock::new(None),
             alerted: std::sync::atomic::AtomicBool::new(false),
             connecting: std::sync::atomic::AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             prompt_tx: broadcast::channel(16).0,
             prompt_registry: parking_lot::Mutex::new(HashMap::new()),
             prompt_counter: AtomicU64::new(0),
@@ -714,6 +749,9 @@ impl SessionState {
                     let Some(state) = sync_state.upgrade() else {
                         break;
                     };
+                    if state.exited.load(Ordering::Acquire) {
+                        break;
+                    }
                     if !state.sync_update_active.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -733,12 +771,15 @@ impl SessionState {
             tokio::spawn(async move {
                 let pty_reader = PtyReader::new(reader);
                 pty_reader.run(Arc::clone(&state)).await;
+                state.exited.store(true, Ordering::Release);
+                let exit_code = state.reap_after_eof();
                 // Notify subscribers that the process has exited
                 log::debug!(
-                    "PTY closed for session {}, broadcasting ProcessExited",
-                    state.id
+                    "PTY closed for session {}, broadcasting ProcessExited({})",
+                    state.id,
+                    exit_code
                 );
-                state.broadcast_event(TerminalEvent::ProcessExited(0));
+                state.broadcast_event(TerminalEvent::ProcessExited(exit_code));
             });
         }
 
@@ -834,9 +875,67 @@ impl SessionState {
 
     /// Check if the terminal is still running
     pub fn is_running(&self) -> bool {
+        if self.exited.load(Ordering::Acquire) {
+            return false;
+        }
         // A session still establishing its SSH connection has no PTY yet but
         // must not be treated as dead.
         self.connecting.load(Ordering::Relaxed) || self.terminal.write().is_running()
+    }
+
+    fn reap_after_eof(&self) -> u32 {
+        let (exit_code, pending_pid) = {
+            let mut term = self.terminal.write();
+            let Some(pty) = term.pty_mut() else {
+                return 0;
+            };
+            let _ = pty.take_ssh_closer();
+            if let Ok(Some(code)) = pty.try_wait() {
+                (code.max(0) as u32, None)
+            } else {
+                #[cfg(unix)]
+                let pid = pty.take_unreaped_pid();
+                #[cfg(not(unix))]
+                let pid: Option<i32> = None;
+                (0, pid)
+            }
+        };
+        #[cfg(unix)]
+        if let Some(pid) = pending_pid {
+            spawn_reap_pid(pid);
+        }
+        #[cfg(not(unix))]
+        let _ = pending_pid;
+        exit_code
+    }
+
+    /// Mark the session exited, tear down its SSH channel and `-L` forwards or
+    /// signal its local child, drop the PTY master fd, and reap the local PID
+    /// off-thread so no `<defunct>` shell leaks.
+    pub fn terminate_and_reap(&self, signal: i32) {
+        self.exited.store(true, Ordering::Release);
+        self.prompt_registry.lock().clear();
+
+        let Some(mut pty) = self.terminal.write().take_pty() else {
+            return;
+        };
+
+        if let Some(closer) = pty.take_ssh_closer() {
+            drop(pty);
+            tokio::task::spawn_blocking(move || {
+                let _ = closer.close_channel();
+            });
+            return;
+        }
+
+        let _ = pty.send_signal(signal);
+        #[cfg(unix)]
+        let pending_pid = pty.take_unreaped_pid();
+        drop(pty);
+        #[cfg(unix)]
+        if let Some(pid) = pending_pid {
+            spawn_reap_pid(pid);
+        }
     }
 
     /// Get the child process ID

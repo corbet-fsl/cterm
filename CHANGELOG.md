@@ -32,6 +32,9 @@ is omitted for readability.
 - GTK: terminal bell events (`\x07`) no longer deadlock the main thread by
   re-locking the non-reentrant terminal mutex inside `setup_daemon_reader`;
   bell and title callbacks are now deferred until after the lock is released.
+- `ctermd` now reaps exited and destroyed local child processes to prevent
+  `<defunct>` zombies, marks exited SSH sessions as dead, and closes SSH
+  channels and `-L` port forwards on teardown.
 - `ctermd` no longer deadlocks when a native SSH session stalls: SSH writes
   and window-change resizes run on the session's dedicated writer thread
   outside the terminal lock, and `cleanup_dead_sessions` releases

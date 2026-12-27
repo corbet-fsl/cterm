@@ -158,7 +158,6 @@ pub struct SshPty {
 pub struct SshPtyWriter {
     client: SharedClient,
     channel_id: u32,
-    #[allow(dead_code)]
     forwards_stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -174,6 +173,20 @@ impl SshPtyWriter {
                 new_size.pixel_height as u32,
             )
             .map_err(|e| io::Error::other(format!("window-change: {e}")))
+    }
+
+    pub fn stop_forwards(&self) {
+        self.forwards_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn send_eof(&self) -> io::Result<()> {
+        self.client.channel_send_eof(self.channel_id)
+    }
+
+    pub fn close_channel(&self) -> io::Result<()> {
+        self.stop_forwards();
+        self.client.close_channel(self.channel_id)
     }
 }
 
@@ -284,15 +297,26 @@ impl SshPty {
         Ok(guard.as_ref().and_then(|s| s.exit_status()))
     }
 
-    pub fn send_signal(&self, _signal: i32) -> io::Result<()> {
-        // puressh does not yet expose an out-of-band "signal" channel request;
-        // closing the write half is the closest we can do for terminal signals.
-        if let Ok(mut guard) = self.stream.lock() {
-            if let Some(stream) = guard.as_mut() {
-                let _ = stream.send_eof();
-            }
+    pub fn stop_forwards(&self) {
+        self.forwards_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn send_signal(&self, signal: i32) -> io::Result<()> {
+        // puressh does not yet expose an out-of-band "signal" channel request.
+        // Route through the SharedClient (not self.stream, which is moved out
+        // when the reader starts) so termination signals actually close the
+        // channel, unblock the reader thread, and tear down `-L` forwards.
+        #[cfg(unix)]
+        let is_terminate = matches!(signal, libc::SIGHUP | libc::SIGTERM | libc::SIGKILL);
+        #[cfg(not(unix))]
+        let is_terminate = matches!(signal, 1 | 9 | 15);
+        if is_terminate {
+            self.stop_forwards();
+            self.client.close_channel(self.channel_id)
+        } else {
+            self.client.channel_send_eof(self.channel_id)
         }
-        Ok(())
     }
 
     /// Clone a write/control handle suitable for a dedicated writer thread.
