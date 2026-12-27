@@ -2556,6 +2556,7 @@ impl TerminalWidget {
     ///
     /// `daemon_socket` specifies which socket to connect to. For remote (SSH-tunneled)
     /// sessions this is the local forwarded socket; for local sessions it's None.
+    #[allow(clippy::too_many_arguments)]
     fn setup_daemon_reader(
         &self,
         session_id: String,
