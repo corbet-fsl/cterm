@@ -16,6 +16,8 @@ is omitted for readability.
   formats), with parse errors collected for reporting.
 - GTK: `config.toml` and custom theme parse errors are now shown in a
   dismissable notice banner in the window naming each file and error.
+- `docs/configuration.md` now documents `cursor_style` and `cursor_blink`
+  (and `background_image*`) directly under `[appearance]` to match the parser.
 - OSC 52 clipboard writes now bypass VTE's 8 KB OSC buffer via a bounded
   pre-VTE interceptor (4 MiB cap), accept unpadded base64, and treat empty
   payloads as clipboard clears.

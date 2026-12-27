@@ -48,12 +48,11 @@ TERM = "xterm-256color"
 # Theme name (built-in or custom)
 theme = "Tokyo Night"
 
-[appearance.font]
-# Font family (monospace font recommended)
-family = "JetBrains Mono"
+# Cursor style: "block", "underline", or "bar"
+cursor_style = "block"
 
-# Font size in points
-size = 12
+# Whether the cursor should blink
+cursor_blink = true
 
 # Background image (absolute path recommended, empty = none). Painted
 # under default cell backgrounds; explicit cell colors still cover it.
@@ -63,12 +62,12 @@ size = 12
 # background_image_opacity = 1.0
 # background_image_fit = "cover"
 
-[appearance.cursor]
-# Cursor style: "block", "underline", or "bar"
-style = "block"
+[appearance.font]
+# Font family (monospace font recommended)
+family = "JetBrains Mono"
 
-# Whether the cursor should blink
-blink = true
+# Font size in points
+size = 12
 ```
 
 ### Tab Settings

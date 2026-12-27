@@ -429,7 +429,7 @@ impl Default for AppearanceConfig {
 }
 
 /// Cursor style options
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CursorStyleConfig {
     #[default]
@@ -2563,5 +2563,27 @@ selection_foreground = "#ffffff"
         let (theme, errors) = resolve_theme_in_dir(&config, Some(&missing));
         assert!(errors.is_empty());
         assert_eq!(theme.name, "Dracula");
+    }
+
+    #[test]
+    fn test_documented_appearance_example_parses() {
+        let parsed: Config = toml::from_str(
+            r#"
+[appearance]
+theme = "Tokyo Night"
+cursor_style = "underline"
+cursor_blink = false
+
+[appearance.font]
+family = "JetBrains Mono"
+size = 12
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.appearance.theme, "Tokyo Night");
+        assert_eq!(parsed.appearance.cursor_style, CursorStyleConfig::Underline);
+        assert!(!parsed.appearance.cursor_blink);
+        assert_eq!(parsed.appearance.font.family, "JetBrains Mono");
+        assert_eq!(parsed.appearance.font.size, 12.0);
     }
 }
