@@ -21,6 +21,10 @@ is omitted for readability.
   abandoned temp files on drop.
 - `line_feed` below the scroll region no longer scrolls the region above, and
   OSC 66 multicell cursor advancement no longer hangs when it cannot move down.
+- GTK: legacy `Ctrl+Alt+<char>` chords now emit `ESC` + control byte
+  (including broadcast), and Kitty enhanced all-keys/event-types modes
+  bypass `IMContext::filter_keypress` for non-preedit, non-dead/compose,
+  non-IM-trigger keys.
 - GTK: drop the tab registry borrow before calling `grab_focus()` on tab
   clicks, focus restore, window present, and reconnected pane tabs so the
   synchronous `notify::has-focus` callback can activate the pane and sync

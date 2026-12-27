@@ -46,8 +46,9 @@ use cterm_ui::theme::Theme;
 
 use crate::broadcast::{broadcast_to_peers, KeyRoute};
 use crate::keyboard::{
-    associated_text_for_gdk_key, gtk_state_to_modifiers, keyval_to_key, reported_key_from_gdk,
-    should_route_enhanced_key, ReportedKey,
+    associated_text_for_gdk_key, gtk_state_to_modifiers, keyval_to_key, legacy_ctrl_byte,
+    reported_key_from_gdk, should_bypass_im_for_enhanced_key, should_route_enhanced_key,
+    ReportedKey,
 };
 use crate::search_bar::SearchBar;
 
@@ -1093,6 +1094,7 @@ impl TerminalWidget {
         let broadcast_key = Rc::clone(&self.broadcast);
         let broadcast_own = Arc::clone(&terminal);
         let im_key = im_context.clone();
+        let preedit_key = Rc::clone(&self.preedit);
         let enhanced_keys_down = Rc::clone(&enhanced_keys);
         key_controller.connect_key_pressed(move |controller, keyval, keycode, state| {
             // Reset scroll to bottom on any user input. A bare modifier is
@@ -1106,18 +1108,31 @@ impl TerminalWidget {
             }
 
             let has_ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-
-            // Let the IM context try to handle the key first. This must happen
-            // before enhanced-character routing so triggers such as Ctrl+Space
-            // and active composition continue to belong to the input method.
-            if let Some(event) = controller.current_event() {
-                if im_key.filter_keypress(&event) {
-                    return glib::Propagation::Stop;
-                }
-            }
-
             let modifiers = gtk_state_to_modifiers(state);
             let reported_key = reported_key_from_gdk(controller, keyval, keycode);
+            let preedit_active = preedit_key.borrow().active;
+            let bypass_im = reported_key.is_some_and(|reported| {
+                let term = terminal_key.lock();
+                should_bypass_im_for_enhanced_key(
+                    &term,
+                    reported.key,
+                    keyval,
+                    modifiers,
+                    preedit_active,
+                )
+            });
+
+            // Let the IM context try to handle the key first unless Kitty
+            // all-keys/event-types mode needs the physical event directly.
+            // Preedit, dead/compose keys, and IM triggers always stay with IM.
+            if !bypass_im
+                && controller
+                    .current_event()
+                    .is_some_and(|event| im_key.filter_keypress(&event))
+            {
+                return glib::Propagation::Stop;
+            }
+
             if let Some(reported) = reported_key {
                 let mut term = terminal_key.lock();
                 if should_route_enhanced_key(&term, reported.key, modifiers) {
@@ -1177,30 +1192,28 @@ impl TerminalWidget {
 
             // Get the character for this key
             if let Some(c) = keyval.to_unicode() {
-                // Handle Ctrl+letter -> control character
-                if has_ctrl && !has_alt {
-                    let mut term = terminal_key.lock();
-                    let ctrl_char = match c.to_ascii_lowercase() {
-                        'a'..='z' => Some(c.to_ascii_lowercase() as u8 - b'a' + 1),
-                        '[' | '3' => Some(0x1b), // Escape
-                        '\\' | '4' => Some(0x1c),
-                        ']' | '5' => Some(0x1d),
-                        '^' | '6' => Some(0x1e),
-                        '_' | '7' | '/' => Some(0x1f),
-                        ' ' | '2' | '@' => Some(0x00), // Ctrl-Space/Ctrl-@
-                        '?' | '8' => Some(0x7f),       // DEL
-                        _ => None,
-                    };
-
-                    if let Some(byte) = ctrl_char {
-                        if let Err(e) = term.write(&[byte]) {
+                // Handle Ctrl+letter (and Ctrl+Alt+letter -> ESC + control byte)
+                if has_ctrl {
+                    if let Some(byte) = legacy_ctrl_byte(c) {
+                        let route = if has_alt {
+                            KeyRoute::AltCtrlByte(byte)
+                        } else {
+                            KeyRoute::CtrlByte(byte)
+                        };
+                        let mut term = terminal_key.lock();
+                        let write_res = if has_alt {
+                            term.write(&[0x1b, byte])
+                        } else {
+                            term.write(&[byte])
+                        };
+                        if let Err(e) = write_res {
                             log::error!("Failed to write to PTY: {}", e);
                         }
                         drop(term);
                         broadcast_to_peers(
                             &broadcast_key,
                             &broadcast_own,
-                            &KeyRoute::CtrlByte(byte),
+                            &route,
                             modifiers,
                             KeyEventKind::Press,
                         );

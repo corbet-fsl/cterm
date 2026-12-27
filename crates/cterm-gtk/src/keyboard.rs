@@ -77,6 +77,62 @@ pub(crate) fn should_route_enhanced_key(term: &Terminal, key: Key, modifiers: Mo
     }
 }
 
+/// Convert a character pressed with Ctrl in legacy mode to its control byte.
+pub(crate) fn legacy_ctrl_byte(c: char) -> Option<u8> {
+    match c.to_ascii_lowercase() {
+        'a'..='z' => Some(c.to_ascii_lowercase() as u8 - b'a' + 1),
+        '[' | '3' => Some(0x1b), // Escape
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '7' | '/' => Some(0x1f),
+        ' ' | '2' | '@' => Some(0x00), // Ctrl-Space/Ctrl-@
+        '?' | '8' => Some(0x7f),       // DEL
+        _ => None,
+    }
+}
+
+/// Whether `keyval` starts a dead-key or compose sequence that must stay with the IM.
+pub(crate) fn is_dead_or_compose_key(keyval: gdk::Key) -> bool {
+    (gdk::Key::dead_grave..=gdk::Key::dead_currency).contains(&keyval)
+        || (gdk::Key::dead_a..=gdk::Key::dead_longsolidusoverlay).contains(&keyval)
+        || keyval == gdk::Key::Multi_key
+}
+
+/// Whether the keypress is a common input-method toggle or Unicode-entry trigger.
+pub(crate) fn is_im_trigger(keyval: gdk::Key, modifiers: Modifiers) -> bool {
+    let without_alt = !modifiers.contains(Modifiers::ALT);
+    let ctrl_or_super_space = without_alt
+        && keyval == gdk::Key::space
+        && modifiers.intersects(Modifiers::CTRL | Modifiers::SUPER);
+    let ctrl_shift_u = without_alt
+        && matches!(keyval, gdk::Key::u | gdk::Key::U)
+        && modifiers.contains(Modifiers::CTRL | Modifiers::SHIFT);
+    ctrl_or_super_space || ctrl_shift_u
+}
+
+/// Whether to skip `IMContext::filter_keypress` so Kitty enhanced key encoding
+/// sees the physical key event instead of a raw IM commit.
+pub(crate) fn should_bypass_im_for_enhanced_key(
+    term: &Terminal,
+    key: Key,
+    keyval: gdk::Key,
+    modifiers: Modifiers,
+    preedit_active: bool,
+) -> bool {
+    if preedit_active || is_dead_or_compose_key(keyval) || is_im_trigger(keyval, modifiers) {
+        return false;
+    }
+    let flags = term.screen().keyboard_enhancement_flags();
+    if !flags.intersects(
+        KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+    ) {
+        return false;
+    }
+    should_route_enhanced_key(term, key, modifiers)
+}
+
 pub(crate) fn reported_key_from_gdk(
     controller: &EventControllerKey,
     keyval: gdk::Key,
@@ -313,6 +369,113 @@ mod tests {
             &terminal,
             Key::Named(NamedKey::LeftShift),
             Modifiers::SHIFT,
+        ));
+    }
+
+    #[test]
+    fn legacy_ctrl_byte_maps_ascii_control_chords() {
+        assert_eq!(legacy_ctrl_byte('f'), Some(0x06));
+        assert_eq!(legacy_ctrl_byte('F'), Some(0x06));
+        assert_eq!(legacy_ctrl_byte('['), Some(0x1b));
+        assert_eq!(legacy_ctrl_byte('/'), Some(0x1f));
+        assert_eq!(legacy_ctrl_byte(' '), Some(0x00));
+        assert_eq!(legacy_ctrl_byte('?'), Some(0x7f));
+        assert_eq!(legacy_ctrl_byte('-'), None);
+    }
+
+    #[test]
+    fn im_bypass_only_applies_to_enhanced_all_keys_or_event_modes() {
+        let mut legacy = Terminal::new(8, 2, ScreenConfig::default());
+        assert!(!should_bypass_im_for_enhanced_key(
+            &legacy,
+            Key::Char('a'),
+            gdk::Key::a,
+            Modifiers::empty(),
+            false,
+        ));
+        legacy.process(b"\x1b[>1u");
+        assert!(!should_bypass_im_for_enhanced_key(
+            &legacy,
+            Key::Char('a'),
+            gdk::Key::a,
+            Modifiers::CTRL,
+            false,
+        ));
+
+        let mut all_keys = Terminal::new(8, 2, ScreenConfig::default());
+        all_keys.process(b"\x1b[>8u");
+        assert!(should_bypass_im_for_enhanced_key(
+            &all_keys,
+            Key::Char('a'),
+            gdk::Key::a,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(!should_bypass_im_for_enhanced_key(
+            &all_keys,
+            Key::Char('a'),
+            gdk::Key::a,
+            Modifiers::empty(),
+            true,
+        ));
+        assert!(!should_bypass_im_for_enhanced_key(
+            &all_keys,
+            Key::Char('\''),
+            gdk::Key::dead_acute,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(!should_bypass_im_for_enhanced_key(
+            &all_keys,
+            Key::Char(' '),
+            gdk::Key::Multi_key,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(!should_bypass_im_for_enhanced_key(
+            &all_keys,
+            Key::Char(' '),
+            gdk::Key::space,
+            Modifiers::CTRL,
+            false,
+        ));
+        assert!(!should_bypass_im_for_enhanced_key(
+            &all_keys,
+            Key::Char(' '),
+            gdk::Key::space,
+            Modifiers::SUPER,
+            false,
+        ));
+        assert!(!should_bypass_im_for_enhanced_key(
+            &all_keys,
+            Key::Char('u'),
+            gdk::Key::U,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            false,
+        ));
+
+        let mut events = Terminal::new(8, 2, ScreenConfig::default());
+        events.process(b"\x1b[>2u");
+        assert!(should_bypass_im_for_enhanced_key(
+            &events,
+            Key::Up,
+            gdk::Key::Up,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(should_bypass_im_for_enhanced_key(
+            &events,
+            Key::NumpadDigit(1),
+            gdk::Key::KP_1,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(!should_bypass_im_for_enhanced_key(
+            &events,
+            Key::Char('a'),
+            gdk::Key::a,
+            Modifiers::empty(),
+            false,
         ));
     }
 }

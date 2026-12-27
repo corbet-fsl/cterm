@@ -38,6 +38,8 @@ pub(crate) enum KeyRoute {
     Special(Key),
     /// Ctrl+letter control byte.
     CtrlByte(u8),
+    /// Ctrl+Alt+letter as ESC + control byte.
+    AltCtrlByte(u8),
     /// Alt+key as ESC + char.
     AltChar(char),
     /// Plain text through `handle_text_input`.
@@ -66,6 +68,7 @@ pub(crate) fn encode_key_route(
         }
         KeyRoute::Special(key) => term.handle_key(*key, modifiers),
         KeyRoute::CtrlByte(byte) => Some(vec![*byte]),
+        KeyRoute::AltCtrlByte(byte) => Some(vec![0x1b, *byte]),
         KeyRoute::AltChar(c) => {
             let mut buf = vec![0x1b];
             let mut char_buf = [0u8; 4];
@@ -215,6 +218,15 @@ mod tests {
                 KeyEventKind::Press,
             ),
             Some(vec![0x01])
+        );
+        assert_eq!(
+            encode_key_route(
+                &mut term,
+                &KeyRoute::AltCtrlByte(0x06),
+                Modifiers::CTRL | Modifiers::ALT,
+                KeyEventKind::Press,
+            ),
+            Some(vec![0x1b, 0x06])
         );
         assert_eq!(
             encode_key_route(
