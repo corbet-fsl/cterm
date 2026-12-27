@@ -1016,6 +1016,11 @@ impl SshTunnel {
         self.opener.clone()
     }
 
+    /// Whether the tunnel serve loop is still running.
+    pub fn is_alive(&self) -> bool {
+        !self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Stop the serve loop. Idempotent.
     pub fn close(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);

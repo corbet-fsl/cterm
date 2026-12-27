@@ -221,6 +221,16 @@ pub struct SshTunnelHandle {
 
 #[cfg(unix)]
 impl SshTunnelHandle {
+    /// Registry key used to dial fresh gRPC channels over this SSH tunnel.
+    pub(crate) fn tunnel_key(&self) -> Option<&Path> {
+        self.key.as_deref()
+    }
+
+    /// Whether the underlying SSH tunnel serve loop is still alive.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.tunnel.as_ref().is_some_and(|t| t.is_alive())
+    }
+
     /// Stop the tunnel and remove it from the registry. No-op if already gone.
     pub fn kill(&self) {
         if let Some(key) = &self.key {
@@ -457,8 +467,16 @@ impl DaemonConnection {
         let tunnel = Arc::new(tunnel);
         register_ssh_tunnel(tunnel_key.clone(), Arc::clone(&tunnel));
 
-        // Dial the gRPC connection directly over the SSH channel.
-        let conn = Self::connect_via_ssh(&tunnel_key, tunnel.opener()).await?;
+        // Dial the gRPC connection directly over the SSH channel. If the
+        // initial dial or handshake fails, unregister and close the tunnel so
+        // it doesn't leak in `SSH_TUNNELS` with a live pump thread.
+        let conn = match Self::connect_via_ssh(&tunnel_key, tunnel.opener()).await {
+            Ok(conn) => conn,
+            Err(err) => {
+                unregister_ssh_tunnel(&tunnel_key);
+                return Err(err);
+            }
+        };
         let tunnel_handle = SshTunnelHandle {
             tunnel: Some(tunnel),
             key: Some(tunnel_key),
@@ -511,9 +529,14 @@ impl DaemonConnection {
             endpoint.connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
                 let opener = opener.clone();
                 async move {
-                    // Opening the channel is a quick round-trip to the serve
-                    // loop (a separate thread); fine to do inline here.
-                    let (reader, writer) = opener.open()?;
+                    // `open_direct_streamlocal` blocks until the remote peer
+                    // confirms the channel open; run it off the reactor thread
+                    // so `CONNECT_TIMEOUT` can fire on `current_thread` runtimes.
+                    let (reader, writer) = tokio::task::spawn_blocking(move || opener.open())
+                        .await
+                        .map_err(|e| {
+                            std::io::Error::other(format!("ssh open channel task panicked: {e}"))
+                        })??;
                     Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(ssh_channel_io(
                         reader, writer,
                     )))

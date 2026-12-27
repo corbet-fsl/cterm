@@ -33,6 +33,10 @@ is omitted for readability.
 - GTK: terminal bell events (`\x07`) no longer deadlock the main thread by
   re-locking the non-reentrant terminal mutex inside `setup_daemon_reader`;
   bell and title callbacks are now deferred until after the lock is released.
+- `RemoteManager` now caches SSH tunnel handles and registry keys instead of
+  runtime-bound gRPC channels, dials fresh channels on the caller's runtime,
+  evicts and reconnects dead tunnels, and avoids holding the global map lock
+  across SSH connects.
 - `ctermd` now reaps exited and destroyed local child processes to prevent
   `<defunct>` zombies, marks exited SSH sessions as dead, and closes SSH
   channels and `-L` port forwards on teardown.
