@@ -98,6 +98,7 @@ fn reconstruct_windows(app: &gtk4::Application, state: UpgradeState) {
 
     let config = load_config().unwrap_or_default();
     let theme = cterm_app::resolve_theme(&config);
+    crate::app::apply_css(&theme);
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -43,6 +43,12 @@ pub fn get_args() -> &'static Args {
     APP_ARGS.get().expect("Args not initialized")
 }
 
+/// Store parsed arguments and return the upgrade-state path if set.
+fn init_app_args(args: Args) -> Option<&'static str> {
+    let _ = APP_ARGS.set(args);
+    get_args().upgrade_state.as_deref()
+}
+
 /// Get the executable path captured at startup
 pub fn get_exe_path() -> &'static std::path::Path {
     EXE_PATH.get().expect("Exe path not initialized")
@@ -105,8 +111,9 @@ pub fn run() {
 
     log::info!("Starting cterm");
 
-    // Check if we're in upgrade receiver mode
-    if let Some(ref state_path) = args.upgrade_state {
+    // Store args before entering upgrade receiver mode so reconstructed
+    // windows and fallback startup can read them via get_args().
+    if let Some(state_path) = init_app_args(args) {
         log::info!(
             "Running in upgrade receiver mode with state file {}",
             state_path
@@ -114,9 +121,6 @@ pub fn run() {
         let exit_code = upgrade_receiver::run_receiver(state_path);
         std::process::exit(i32::from(exit_code.get()));
     }
-
-    // Store args for later access
-    let _ = APP_ARGS.set(args);
 
     // Initialize Adwaita theme engine for proper widget styling
     #[cfg(feature = "adwaita")]
@@ -150,4 +154,19 @@ pub fn run() {
     // the command line (which contains flags that GTK doesn't know)
     let exit_code = app.run_with_args(&[] as &[&str]);
     std::process::exit(i32::from(exit_code.get()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_state_mode_initializes_app_args() {
+        let args = Args::parse_from(["cterm", "--upgrade-state", "/tmp/cterm-upgrade-test"]);
+        assert_eq!(init_app_args(args), Some("/tmp/cterm-upgrade-test"));
+        assert_eq!(
+            get_args().upgrade_state.as_deref(),
+            Some("/tmp/cterm-upgrade-test")
+        );
+    }
 }

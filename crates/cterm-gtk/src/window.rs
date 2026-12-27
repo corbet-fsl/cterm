@@ -2392,9 +2392,10 @@ impl CtermWindow {
                 let current_exe = crate::get_exe_path();
                 log::info!("Re-launching from: {:?}", current_exe);
 
-                // Get the current tabs for state collection
-                let tabs_borrowed = tabs.borrow();
-                let tab_count = tabs_borrowed.len();
+                // Get the current tab count without holding the RefCell borrow
+                // across activate_action("win.execute-upgrade"), which borrows
+                // `tabs` mutably synchronously.
+                let tab_count = tabs.borrow().len();
 
                 log::info!(
                     "Re-launch would preserve {} tabs (not yet fully implemented)",

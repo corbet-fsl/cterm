@@ -32,6 +32,9 @@ is omitted for readability.
 - GTK: terminal bell events (`\x07`) no longer deadlock the main thread by
   re-locking the non-reentrant terminal mutex inside `setup_daemon_reader`;
   bell and title callbacks are now deferred until after the lock is released.
+- GTK: `--upgrade-state` now initializes `APP_ARGS` and applies theme CSS
+  before reconstructing windows, and `debug-relaunch` drops its `tabs`
+  borrow before activating `win.execute-upgrade`.
 - `ctermd` periodic dead-session cleanup no longer shuts down the daemon while
   clients still hold active output, screen-update, or daemon-event streams.
 - Find no longer crashes on a query starting with a non-ASCII character,

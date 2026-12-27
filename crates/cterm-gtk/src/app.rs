@@ -108,7 +108,7 @@ fn rgb_css(c: &cterm_core::color::Rgb) -> String {
 
 /// Apply CSS styling to the application
 /// Uses theme colors for terminal-specific elements, leaving system defaults for dialogs, menus, etc.
-fn apply_css(theme: &Theme) {
+pub(crate) fn apply_css(theme: &Theme) {
     let provider = CssProvider::new();
     let ui = &theme.ui;
 
