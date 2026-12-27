@@ -6395,12 +6395,18 @@ mod tests {
             z_index: 0,
             protocol_image_id: 0,
         };
-        byte_screen.images.insert(1, make_img(1, Arc::clone(&shared)));
-        byte_screen.images.insert(2, make_img(2, Arc::clone(&shared)));
+        byte_screen
+            .images
+            .insert(1, make_img(1, Arc::clone(&shared)));
+        byte_screen
+            .images
+            .insert(2, make_img(2, Arc::clone(&shared)));
         byte_screen.enforce_image_quota_with_limits(Some(2), 10, 24);
         assert_eq!(byte_screen.images().len(), 2);
 
-        byte_screen.images.insert(3, make_img(3, Arc::new(vec![2u8; 16])));
+        byte_screen
+            .images
+            .insert(3, make_img(3, Arc::new(vec![2u8; 16])));
         byte_screen.enforce_image_quota_with_limits(Some(3), 10, 24);
         assert_eq!(byte_screen.images().len(), 1);
         assert!(byte_screen.image_by_id(3).is_some());

@@ -285,7 +285,10 @@ mod tests {
         let lock = gdk::ModifierType::LOCK_MASK;
         let ctrl = gdk::ModifierType::CONTROL_MASK;
         let alt = gdk::ModifierType::ALT_MASK;
-        assert_eq!(hint_key(gdk::Key::a, none), Some((HintKey::Char('a'), None)));
+        assert_eq!(
+            hint_key(gdk::Key::a, none),
+            Some((HintKey::Char('a'), None))
+        );
         assert_eq!(
             hint_key(gdk::Key::A, shift),
             Some((HintKey::Char('A'), Some(HintAction::Copy)))
@@ -294,7 +297,10 @@ mod tests {
             hint_key(gdk::Key::A, none),
             Some((HintKey::Char('A'), Some(HintAction::Copy)))
         );
-        assert_eq!(hint_key(gdk::Key::A, lock), Some((HintKey::Char('A'), None)));
+        assert_eq!(
+            hint_key(gdk::Key::A, lock),
+            Some((HintKey::Char('A'), None))
+        );
         assert_eq!(
             hint_key(gdk::Key::a, ctrl),
             Some((HintKey::Char('a'), Some(HintAction::Paste)))

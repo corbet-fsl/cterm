@@ -3728,7 +3728,11 @@ impl CtermWindow {
         self.tab_bar.update_visibility();
         self.notebook.set_current_page(Some(page_num));
         self.tab_bar.set_active(tab_id);
-        let terminal = self.tabs.borrow().last().map(|tab| Rc::clone(&tab.terminal));
+        let terminal = self
+            .tabs
+            .borrow()
+            .last()
+            .map(|tab| Rc::clone(&tab.terminal));
         if let Some(terminal) = terminal {
             terminal.widget().grab_focus();
         }
@@ -5730,7 +5734,9 @@ fn widget_keeps_keyboard_focus(widget: &gtk4::Widget) -> bool {
         || widget.is::<gtk4::Popover>()
         || widget.is::<gtk4::PopoverMenuBar>()
         || widget.ancestor(gtk4::Popover::static_type()).is_some()
-        || widget.ancestor(gtk4::PopoverMenuBar::static_type()).is_some()
+        || widget
+            .ancestor(gtk4::PopoverMenuBar::static_type())
+            .is_some()
         || is_in_search_bar(widget)
 }
 

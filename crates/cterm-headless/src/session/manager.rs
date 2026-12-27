@@ -804,8 +804,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let ret = unsafe { libc::kill(pid, 0) };
-                if ret == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                if ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                 {
                     return;
                 }
@@ -831,7 +830,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        let pid = session.child_pid().expect("local session must have child pid");
+        let pid = session
+            .child_pid()
+            .expect("local session must have child pid");
         assert!(pid > 0);
 
         manager.destroy_session(&session.id, None).await.unwrap();
@@ -853,7 +854,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        let pid = session.child_pid().expect("local session must have child pid");
+        let pid = session
+            .child_pid()
+            .expect("local session must have child pid");
         assert!(pid > 0);
 
         wait_for_pid_reaped(pid).await;

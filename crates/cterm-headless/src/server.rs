@@ -763,8 +763,11 @@ mod tests {
         drop(stream);
         assert_eq!(active_streams.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(should_auto_shutdown(1, &sm, &active_streams));
-        tokio::time::timeout(std::time::Duration::from_secs(1), shutdown_notify.notified())
-            .await
-            .expect("dropping the last active stream should trigger auto-shutdown");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            shutdown_notify.notified(),
+        )
+        .await
+        .expect("dropping the last active stream should trigger auto-shutdown");
     }
 }

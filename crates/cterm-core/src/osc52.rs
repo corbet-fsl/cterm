@@ -207,10 +207,7 @@ pub(crate) fn apply_osc52_raw(screen: &mut Screen, raw: &[u8]) {
         return;
     };
     let selection_bytes = &raw[..sep];
-    let data_bytes = raw[sep + 1..]
-        .split(|&b| b == b';')
-        .next()
-        .unwrap_or(&[]);
+    let data_bytes = raw[sep + 1..].split(|&b| b == b';').next().unwrap_or(&[]);
     apply_osc52(screen, selection_bytes, data_bytes);
 }
 

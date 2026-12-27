@@ -4055,7 +4055,10 @@ mod tests {
     fn test_kitty_text_sizing_below_scroll_region_does_not_hang() {
         let mut screen = Screen::new(4, 4, ScreenConfig::default());
         let mut parser = Parser::new();
-        parser.parse(&mut screen, b"top\x1b[3;1H\x1b]66;s=2:w=2;A\x07\x1b[1;2r\x1b[4;1Hx");
+        parser.parse(
+            &mut screen,
+            b"top\x1b[3;1H\x1b]66;s=2:w=2;A\x07\x1b[1;2r\x1b[4;1Hx",
+        );
 
         assert_eq!(screen.grid().row(0).unwrap().text(), "top");
         assert!(screen.scrollback().is_empty());
@@ -7105,9 +7108,9 @@ mod tests {
 
     #[test]
     fn test_osc52_large_payload_unpadded_and_clear() {
-        use base64::Engine;
         use crate::osc52::MAX_OSC52_PAYLOAD_BYTES;
         use crate::screen::{ClipboardOperation, ClipboardSelection};
+        use base64::Engine;
 
         let mut screen = make_screen();
         let mut parser = Parser::new();
