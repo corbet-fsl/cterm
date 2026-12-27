@@ -2,6 +2,7 @@
 name = "cterm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description.workspace = true
@@ -41,7 +42,7 @@ default-members = [".", "crates/cterm-headless"]
 [workspace.package]
 version = "0.0.20"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.99"
 authors = ["cterm contributors"]
 license = "FSL-1.1-ALv2"
 repository = "https://git.corbet.ch/corbet-fsl/cterm"

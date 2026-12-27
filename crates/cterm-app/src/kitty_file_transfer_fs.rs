@@ -4641,4 +4641,40 @@ mod tests {
         );
         assert!(!destination.exists());
     }
+
+    #[test]
+    fn msrv_covers_set_times_nofollow() {
+        let parse_minor = |version: &str| -> (u32, u32) {
+            let mut parts = version.split('.');
+            let major = parts
+                .next()
+                .expect("major version")
+                .parse()
+                .expect("numeric major");
+            let minor = parts
+                .next()
+                .expect("minor version")
+                .parse()
+                .expect("numeric minor");
+            (major, minor)
+        };
+
+        let pkg_msrv = parse_minor(env!("CARGO_PKG_RUST_VERSION"));
+        assert!(
+            pkg_msrv >= (1, 99),
+            "cterm-app rust-version {pkg_msrv:?} must be >= 1.99 for std::fs::set_times_nofollow"
+        );
+
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let manifest: toml::Value =
+            toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let workspace_version = manifest["workspace"]["package"]["rust-version"]
+            .as_str()
+            .expect("workspace.package.rust-version must be a string");
+        let workspace_msrv = parse_minor(workspace_version);
+        assert!(
+            workspace_msrv >= (1, 99),
+            "workspace rust-version {workspace_msrv:?} must be >= 1.99 for std::fs::set_times_nofollow"
+        );
+    }
 }

@@ -71,7 +71,7 @@ There are no releases yet. Build from source, as described below.
 
 #### Prerequisites
 
-- Rust 1.88 or later
+- Rust 1.99 or later
 - Protocol Buffers compiler (`protoc`)
 
 **Linux only** - GTK4, libadwaita, Pango, and Cairo development libraries. A
