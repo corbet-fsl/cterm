@@ -11,12 +11,12 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cterm_core::{
     FileTransferAction, FileTransferCommand, FileTransferCompression, FileTransferType,
     FileTransmissionType, MAX_FILE_TRANSFER_CHUNK_BYTES, MAX_FILE_TRANSFER_PATH_BYTES,
 };
-use filetime::{set_file_handle_times, FileTime};
 use flate2::{Decompress, FlushDecompress, Status};
 use fs_at::{LinkEntryType, OpenOptions as OpenOptionsAt, OpenOptionsWriteMode};
 use tempfile::Builder;
@@ -2271,16 +2271,23 @@ fn open_staged_entry_for_rename(
     ))
 }
 
+fn unix_nanos_system_time(nanoseconds: i64) -> SystemTime {
+    if nanoseconds >= 0 {
+        UNIX_EPOCH + Duration::from_nanos(nanoseconds as u64)
+    } else {
+        UNIX_EPOCH - Duration::from_nanos(nanoseconds.unsigned_abs())
+    }
+}
+
 fn apply_symlink_metadata(
     destination: &Path,
     _permissions: Option<u32>,
     mtime: Option<i64>,
 ) -> io::Result<()> {
     if let Some(nanoseconds) = mtime {
-        let seconds = nanoseconds.div_euclid(1_000_000_000);
-        let nanos = nanoseconds.rem_euclid(1_000_000_000) as u32;
-        let time = FileTime::from_unix_time(seconds, nanos);
-        filetime::set_symlink_file_times(destination, time, time)?;
+        let time = unix_nanos_system_time(nanoseconds);
+        let times = fs::FileTimes::new().set_modified(time);
+        fs::set_times_nofollow(destination, times)?;
     }
     Ok(())
 }
@@ -2818,9 +2825,9 @@ fn apply_metadata(file: &fs::File, permissions: Option<u32>, mtime: Option<i64>)
         apply_permissions(file, permissions)?;
     }
     if let Some(nanoseconds) = mtime {
-        let seconds = nanoseconds.div_euclid(1_000_000_000);
-        let nanos = nanoseconds.rem_euclid(1_000_000_000) as u32;
-        set_file_handle_times(file, None, Some(FileTime::from_unix_time(seconds, nanos)))?;
+        let time = unix_nanos_system_time(nanoseconds);
+        let times = fs::FileTimes::new().set_modified(time);
+        file.set_times(times)?;
     }
     Ok(())
 }

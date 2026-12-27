@@ -16,7 +16,6 @@ serde.workspace = true
 toml.workspace = true
 directories.workspace = true
 tempfile.workspace = true
-filetime.workspace = true
 fs_at.workspace = true
 cap-std.workspace = true
 pathdiff.workspace = true
