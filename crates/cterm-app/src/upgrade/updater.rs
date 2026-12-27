@@ -1,7 +1,7 @@
-//! GitHub release update checker and downloader
+//! Forgejo release update checker and downloader
 //!
-//! This module provides functionality to check for updates from GitHub releases,
-//! download new versions, and verify their integrity.
+//! This module provides functionality to check for updates from the project's
+//! Forgejo releases, download new versions, and verify their integrity.
 
 use semver::Version;
 use serde_json::Value;
@@ -10,8 +10,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Canonical GitHub repository used for cterm releases and updates.
-pub const CTERM_GITHUB_REPOSITORY: &str = "corbet-labs/cterm";
+/// Canonical repository ("owner/repo") used for cterm releases and updates.
+pub const CTERM_REPOSITORY: &str = "corbet-fsl/cterm";
+
+/// Forgejo host serving the project forge (release API and web pages).
+pub const CTERM_FORGE_HOST: &str = "git.corbet.ch";
+
+/// Backwards-compatible alias for the repository constant.
+pub use CTERM_REPOSITORY as CTERM_GITHUB_REPOSITORY;
 
 /// Errors that can occur during update operations
 #[derive(Error, Debug)]
@@ -37,7 +43,7 @@ pub enum UpdateError {
     #[error("Unsupported update platform: {os}/{arch}")]
     UnsupportedPlatform { os: String, arch: String },
 
-    #[error("GitHub API rate limit exceeded")]
+    #[error("Release API rate limit exceeded")]
     RateLimited,
 
     #[error("Release not found")]
@@ -67,9 +73,9 @@ pub struct UpdateInfo {
     pub prerelease: bool,
 }
 
-/// Update checker for GitHub releases
+/// Update checker for Forgejo releases
 pub struct Updater {
-    /// GitHub repository in "owner/repo" format
+    /// Repository in "owner/repo" format
     repo: String,
     /// Current version of the application
     current_version: Version,
@@ -81,7 +87,7 @@ impl Updater {
     /// Create a new updater
     ///
     /// # Arguments
-    /// * `repo` - GitHub repository in "owner/repo" format
+    /// * `repo` - Repository in "owner/repo" format
     /// * `current_version` - Current version string
     pub fn new(repo: &str, current_version: &str) -> Result<Self, UpdateError> {
         let version =
@@ -103,12 +109,26 @@ impl Updater {
     ///
     /// Returns `Some(UpdateInfo)` if a newer version is available,
     /// `None` if already on the latest version.
+    /// Forgejo "latest release" API URL for this repository. The response
+    /// shape is GitHub-like (`tag_name`, `assets[].browser_download_url`).
+    pub fn latest_release_url(&self) -> String {
+        format!(
+            "https://{CTERM_FORGE_HOST}/api/v1/repos/{}/releases/latest",
+            self.repo
+        )
+    }
+
+    /// Web URL of the releases page for this repository.
+    pub fn releases_page_url(&self) -> String {
+        format!("https://{CTERM_FORGE_HOST}/{}/releases", self.repo)
+    }
+
     pub fn check_for_update(&self) -> Result<Option<UpdateInfo>, UpdateError> {
-        let url = format!("https://api.github.com/repos/{}/releases/latest", self.repo);
+        let url = self.latest_release_url();
 
         let response = self
             .get(&url)?
-            .header("Accept", "application/vnd.github.v3+json")
+            .header("Accept", "application/json")
             .send()?;
 
         if response.status == 404 {
@@ -132,7 +152,7 @@ impl Updater {
         self.parse_release(&release)
     }
 
-    /// Parse a GitHub release response
+    /// Parse a Forgejo release response
     fn parse_release(&self, release: &Value) -> Result<Option<UpdateInfo>, UpdateError> {
         self.parse_release_for_target(release, std::env::consts::OS, std::env::consts::ARCH)
     }
@@ -659,6 +679,47 @@ mod tests {
             .parse_release_for_target(&release, "freebsd", "x86_64")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn forgejo_latest_release_shape_parses() {
+        // Sample answer shaped like GET /api/v1/repos/{owner}/{repo}/releases/latest
+        // on a Forgejo forge (GitHub-like fields). No network involved.
+        let release = json!({
+            "tag_name": "v0.0.21",
+            "name": "cterm 0.0.21",
+            "body": "notes",
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "cterm-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-linux-x86_64.tar.gz",
+                    "size": 100
+                },
+                {
+                    "name": "cterm-linux-x86_64.tar.gz.sha256",
+                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-linux-x86_64.tar.gz.sha256",
+                    "size": 65
+                }
+            ]
+        });
+        let updater = Updater::new(CTERM_REPOSITORY, "0.0.20").unwrap();
+        let info = updater
+            .parse_release_for_target(&release, "linux", "x86_64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.version, "0.0.21");
+        assert_eq!(info.asset_name, "cterm-linux-x86_64.tar.gz");
+        assert!(info.download_url.contains("cterm-linux-x86_64.tar.gz"));
+        assert_eq!(info.size, 100);
+        assert_eq!(
+            updater.latest_release_url(),
+            "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases/latest"
+        );
+        assert_eq!(
+            updater.releases_page_url(),
+            "https://git.corbet.ch/corbet-fsl/cterm/releases"
+        );
     }
 
     #[test]

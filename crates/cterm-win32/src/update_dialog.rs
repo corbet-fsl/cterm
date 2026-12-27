@@ -1,6 +1,6 @@
 //! Update dialog for cterm
 //!
-//! Provides a dialog window that checks for updates from GitHub releases
+//! Provides a dialog window that checks for updates from Forgejo releases
 //! and displays release notes.
 
 use std::ptr;
@@ -145,9 +145,9 @@ unsafe extern "system" fn window_proc(
             let id = (wparam & 0xFFFF) as i32;
             match id {
                 IDC_OPEN_RELEASES_BTN => {
-                    // Open GitHub releases page
+                    // Open the releases page
                     let url = to_wide(&format!(
-                        "https://github.com/{}/releases",
+                        "https://git.corbet.ch/{}/releases",
                         CTERM_GITHUB_REPOSITORY
                     ));
                     winapi::um::shellapi::ShellExecuteW(

@@ -25,7 +25,7 @@ pub fn check_for_updates_sync(mtm: MainThreadMarker) {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
     alert.setMessageText(&NSString::from_str("Checking for Updates"));
-    alert.setInformativeText(&NSString::from_str("Connecting to GitHub..."));
+    alert.setInformativeText(&NSString::from_str("Connecting to the update server..."));
 
     // Add a spinning progress indicator
     let progress = unsafe {
@@ -376,7 +376,7 @@ fn show_timeout(mtm: MainThreadMarker) {
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str("Update Check Timed Out"));
     alert.setInformativeText(&NSString::from_str(
-        "Could not connect to GitHub to check for updates.\n\n\
+        "Could not connect to the update server.\n\n\
         Please check your internet connection and try again.",
     ));
     alert.addButtonWithTitle(&NSString::from_str("OK"));
@@ -414,8 +414,8 @@ fn create_release_notes_view(mtm: MainThreadMarker, notes: &str) -> Retained<NSS
     scroll_view
 }
 
-/// Open the GitHub releases page in the default browser
+/// Open the releases page in the default browser
 fn open_releases_page() {
-    let url = format!("https://github.com/{}/releases", CTERM_GITHUB_REPOSITORY);
+    let url = format!("https://git.corbet.ch/{}/releases", CTERM_GITHUB_REPOSITORY);
     let _ = std::process::Command::new("open").arg(&url).spawn();
 }

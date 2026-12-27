@@ -41,7 +41,7 @@ fn manual_update_message(version: Option<&str>) -> String {
         |version| format!("Version {version} is available"),
     );
     format!(
-        "{availability}. Automatic installation is not available on this platform yet; install it from GitHub Releases or your package manager."
+        "{availability}. Automatic installation is not available on this platform yet; install it from the project's releases page or your package manager."
     )
 }
 
@@ -309,7 +309,7 @@ pub fn show_update_dialog(parent: &impl IsA<Window>) {
                 }
                 Err(UpdateError::UnsupportedPlatform { .. }) => {
                     // Version comparison happens before release asset selection,
-                    // so this error means GitHub has a newer release but this
+                    // so this error means the forge has a newer release but this
                     // GTK platform has no safe automatic installer contract.
                     *state_check.borrow_mut() = UpdateState::ManualOnly;
                     status_label_check.set_text(&manual_update_message(None));

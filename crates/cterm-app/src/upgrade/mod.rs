@@ -6,7 +6,7 @@
 //! reconstructs windows with the same tabs and session mappings.
 //!
 //! The updater module handles checking for updates, downloading, and
-//! verifying new binaries from GitHub releases.
+//! verifying new binaries from Forgejo releases.
 
 mod protocol;
 mod state;
@@ -17,4 +17,6 @@ pub use state::{
     PaneLaunchContext, PaneUpgradeState, PortForwardLaunchState, SshLaunchState, TabUpgradeState,
     UpgradeState, WindowUpgradeState,
 };
-pub use updater::{UpdateError, UpdateInfo, Updater, CTERM_GITHUB_REPOSITORY};
+pub use updater::{
+    UpdateError, UpdateInfo, Updater, CTERM_FORGE_HOST, CTERM_GITHUB_REPOSITORY, CTERM_REPOSITORY,
+};

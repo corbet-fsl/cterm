@@ -11,9 +11,11 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tonic::transport::Channel;
 
-/// GitHub repository for downloading ctermd releases
+/// Repository and forge host for downloading ctermd releases.
 #[cfg(unix)]
-const CTERM_GITHUB_REPOSITORY: &str = "corbet-labs/cterm";
+const CTERM_REPOSITORY: &str = "corbet-fsl/cterm";
+#[cfg(unix)]
+const CTERM_FORGE_HOST: &str = "git.corbet.ch";
 
 /// Max time to establish the HTTP/2 transport to the daemon. A wedged daemon can
 /// accept the socket connection (the listen backlog is kernel-side) yet never
@@ -81,7 +83,7 @@ if [ -z "$CTERMD" ]; then
     *) echo "Unsupported OS: $(uname -s)" >&2; exit 1;;
   esac
   mkdir -p "$HOME/.local/bin"
-  URL="https://github.com/{repo}/releases/latest/download/$ASSET.tar.gz"
+  URL="https://{host}/api/v1/repos/{repo}/releases/latest/assets/$ASSET.tar.gz"
   echo "Installing ctermd from $URL" >&2
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL "$URL" | tar xzf - --strip-components=1 -C "$HOME/.local/bin" "$ASSET/ctermd"
@@ -96,7 +98,8 @@ if [ -z "$CTERMD" ]; then
 fi
 "$CTERMD" >/dev/null 2>&1 || true
 "$CTERMD" --print-socket-path"#,
-        repo = CTERM_GITHUB_REPOSITORY
+        repo = CTERM_REPOSITORY,
+        host = CTERM_FORGE_HOST
     )
 }
 
@@ -1391,9 +1394,10 @@ mod tests {
         let script = remote_setup_script();
 
         assert!(script.contains(
-            "https://github.com/corbet-labs/cterm/releases/latest/download/$ASSET.tar.gz"
+            "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases/latest/assets/$ASSET.tar.gz"
         ));
         assert!(!script.contains("KarpelesLab/cterm"));
+        assert!(!script.contains("github.com/corbet-labs"));
     }
 
     #[cfg(unix)]
