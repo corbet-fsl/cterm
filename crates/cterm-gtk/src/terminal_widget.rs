@@ -3638,7 +3638,18 @@ fn calculate_cell_dimensions(font_family: &str, font_size: f64) -> CellDimension
 /// cannot break out of bracketed paste mode.
 pub(crate) fn format_paste_text(text: &str, bracketed: bool) -> String {
     if bracketed {
-        let safe = text.replace("\x1b[201~", "").replace("\x1b[200~", "");
+        let mut safe = String::with_capacity(text.len());
+        for ch in text.chars() {
+            safe.push(ch);
+            if ch == '~' {
+                for marker in ["\x1b[201~", "\x1b[200~", "\u{009b}201~", "\u{009b}200~"] {
+                    if safe.ends_with(marker) {
+                        safe.truncate(safe.len() - marker.len());
+                        break;
+                    }
+                }
+            }
+        }
         format!("\x1b[200~{safe}\x1b[201~")
     } else {
         text.to_string()
@@ -5254,5 +5265,24 @@ mod kitty_color_tests {
             format_paste_text("x\x1b[201~bad\x1b[200~y", true),
             "\x1b[200~xbady\x1b[201~"
         );
+        for hostile in [
+            "\x1b[20\x1b[201~1~",
+            "\x1b[20\x1b[200~1~",
+            "\x1b[20\x1b[20\x1b[201~1~1~",
+            "\x1b\x1b[201~[201~",
+            "\u{009b}20\u{009b}201~1~",
+        ] {
+            let formatted = format_paste_text(hostile, true);
+            let inner = formatted
+                .strip_prefix("\x1b[200~")
+                .and_then(|s| s.strip_suffix("\x1b[201~"))
+                .expect("expected outer bracketed paste markers");
+            for marker in ["\x1b[201~", "\x1b[200~", "\u{009b}201~", "\u{009b}200~"] {
+                assert!(
+                    !inner.contains(marker),
+                    "inner paste still contained marker {marker:?} for input {hostile:?}: {inner:?}"
+                );
+            }
+        }
     }
 }
