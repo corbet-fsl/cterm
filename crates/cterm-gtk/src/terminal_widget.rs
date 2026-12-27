@@ -2922,8 +2922,11 @@ impl TerminalWidget {
                         // are handled after `drop(term)` below. Desktop
                         // notifications join them: delivery re-locks the
                         // terminal for occasion filtering and PTY reports.
+                        // Bell and title callbacks also run after unlock so
+                        // callers can inspect the terminal without re-locking.
                         let mut deferred_rich = Vec::new();
                         let mut deferred_notifications = Vec::new();
+                        let mut deferred_ui_callbacks = Vec::new();
                         // Remote-read approvals need the terminal `Arc` for
                         // the async dialog callback, but the lock is held
                         // across this loop — defer them past `drop(term)`,
@@ -2964,19 +2967,17 @@ impl TerminalWidget {
                                     }
                                 }
                                 TerminalEvent::Bell => {
-                                    ring_visual_bell(
-                                        terminal_main.lock().screen(),
+                                    if handle_locked_bell(
+                                        term.screen(),
                                         &visual_bell_flash,
-                                        &drawing_area,
-                                    );
-                                    if let Some(ref callback) = *on_bell.borrow() {
-                                        callback();
+                                        &mut deferred_ui_callbacks,
+                                    ) {
+                                        schedule_visual_bell_redraw(&drawing_area);
                                     }
                                 }
-                                TerminalEvent::TitleChanged(ref title) => {
-                                    if let Some(ref callback) = *on_title_change.borrow() {
-                                        callback(title);
-                                    }
+                                TerminalEvent::TitleChanged(title) => {
+                                    deferred_ui_callbacks
+                                        .push(DeferredUiCallback::TitleChanged(title));
                                 }
                                 TerminalEvent::DesktopNotification(notification) => {
                                     deferred_notifications.push(notification);
@@ -3037,14 +3038,23 @@ impl TerminalWidget {
 
                         if term.screen().bell {
                             term.screen_mut().bell = false;
-                            ring_visual_bell(term.screen(), &visual_bell_flash, &drawing_area);
-                            if let Some(ref callback) = *on_bell.borrow() {
-                                callback();
+                            if handle_locked_bell(
+                                term.screen(),
+                                &visual_bell_flash,
+                                &mut deferred_ui_callbacks,
+                            ) {
+                                schedule_visual_bell_redraw(&drawing_area);
                             }
                         }
 
                         let transfers = term.screen_mut().take_file_transfers();
                         drop(term);
+
+                        flush_deferred_ui_callbacks(
+                            deferred_ui_callbacks,
+                            &on_bell,
+                            &on_title_change,
+                        );
 
                         for op in deferred_rich {
                             Self::handle_rich_clipboard_request(&terminal_main, &drawing_area, op);
@@ -4337,6 +4347,55 @@ fn arm_visual_bell_flash(
     active
 }
 
+enum DeferredUiCallback {
+    Bell,
+    TitleChanged(String),
+}
+
+fn handle_locked_bell(
+    screen: &cterm_core::Screen,
+    flash: &Rc<RefCell<Option<VisualBellFlash>>>,
+    deferred: &mut Vec<DeferredUiCallback>,
+) -> bool {
+    deferred.push(DeferredUiCallback::Bell);
+    arm_visual_bell_flash(screen, flash)
+}
+
+fn flush_deferred_ui_callbacks(
+    callbacks: Vec<DeferredUiCallback>,
+    on_bell: &EventCallback,
+    on_title_change: &TitleCallback,
+) {
+    for callback in callbacks {
+        match callback {
+            DeferredUiCallback::Bell => {
+                if let Some(ref cb) = *on_bell.borrow() {
+                    cb();
+                }
+            }
+            DeferredUiCallback::TitleChanged(title) => {
+                if let Some(ref cb) = *on_title_change.borrow() {
+                    cb(&title);
+                }
+            }
+        }
+    }
+}
+
+fn schedule_visual_bell_redraw(drawing_area: &DrawingArea) {
+    drawing_area.queue_draw();
+    let redraw = drawing_area.downgrade();
+    glib::timeout_add_local(
+        VisualBellFlash::DURATION + Duration::from_millis(50),
+        move || {
+            if let Some(area) = redraw.upgrade() {
+                area.queue_draw();
+            }
+            glib::ControlFlow::Break
+        },
+    );
+}
+
 /// Run one bell through the Kitty visual-bell path.
 ///
 /// Arms a fullscreen tint when the `visual_bell` slot holds an explicit
@@ -4349,20 +4408,9 @@ fn ring_visual_bell(
     flash: &Rc<RefCell<Option<VisualBellFlash>>>,
     drawing_area: &DrawingArea,
 ) {
-    if !arm_visual_bell_flash(screen, flash) {
-        return;
+    if arm_visual_bell_flash(screen, flash) {
+        schedule_visual_bell_redraw(drawing_area);
     }
-    drawing_area.queue_draw();
-    let redraw = drawing_area.downgrade();
-    glib::timeout_add_local(
-        VisualBellFlash::DURATION + Duration::from_millis(50),
-        move || {
-            if let Some(area) = redraw.upgrade() {
-                area.queue_draw();
-            }
-            glib::ControlFlow::Break
-        },
-    );
 }
 
 fn draw_cell_decorations(
@@ -5031,5 +5079,55 @@ mod kitty_color_tests {
         screen.set_kitty_setting(KittyColorKey::VisualBell, KittyColorSetting::Default);
         assert!(!arm_visual_bell_flash(&screen, &slot));
         assert!(slot.borrow().is_none());
+    }
+
+    #[test]
+    fn bell_and_title_events_arm_without_relocking_and_dispatch_after_unlock() {
+        let mut inner = Terminal::new(80, 24, ScreenConfig::default());
+        inner.screen_mut().set_kitty_setting(
+            KittyColorKey::VisualBell,
+            KittyColorSetting::Color(Rgb::new(4, 5, 6)),
+        );
+        let terminal = Arc::new(Mutex::new(inner));
+        let flash: Rc<RefCell<Option<VisualBellFlash>>> = Rc::new(RefCell::new(None));
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let on_bell: EventCallback = {
+            let terminal = Arc::clone(&terminal);
+            let calls = Rc::clone(&calls);
+            Rc::new(RefCell::new(Some(Box::new(move || {
+                assert!(terminal.try_lock().is_some());
+                calls.borrow_mut().push("bell".to_string());
+            }))))
+        };
+        let on_title_change: TitleCallback = {
+            let terminal = Arc::clone(&terminal);
+            let calls = Rc::clone(&calls);
+            Rc::new(RefCell::new(Some(Box::new(move |title| {
+                assert!(terminal.try_lock().is_some());
+                calls.borrow_mut().push(format!("title:{title}"));
+            }))))
+        };
+
+        let mut deferred = Vec::new();
+        let mut term = terminal.lock();
+        let events = term.process_mirror(b"\x07\x1b]0;hi\x1b\\");
+        for event in events {
+            match event {
+                TerminalEvent::Bell => {
+                    assert!(handle_locked_bell(term.screen(), &flash, &mut deferred));
+                }
+                TerminalEvent::TitleChanged(title) => {
+                    deferred.push(DeferredUiCallback::TitleChanged(title));
+                }
+                _ => {}
+            }
+        }
+        assert!(flash.borrow().is_some());
+        assert!(calls.borrow().is_empty());
+        drop(term);
+
+        flush_deferred_ui_callbacks(deferred, &on_bell, &on_title_change);
+        assert_eq!(*calls.borrow(), vec!["bell", "title:hi"]);
     }
 }
