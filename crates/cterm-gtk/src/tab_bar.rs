@@ -11,9 +11,16 @@ use gtk4::{Box as GtkBox, Button, GestureClick, Label, Orientation, PopoverMenu}
 /// Callback type for tab bar events
 type TabCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 /// Callback map type for per-tab callbacks
-type TabCallbackMap = Rc<RefCell<HashMap<u64, Box<dyn Fn()>>>>;
+type TabCallbackMap = Rc<RefCell<HashMap<u64, Rc<dyn Fn()>>>>;
 /// Callback type for tab-specific events with tab ID
 type TabIdCallback = Rc<RefCell<Option<Box<dyn Fn(u64)>>>>;
+
+fn invoke_tab_callback(callbacks: &TabCallbackMap, tab_id: u64) {
+    let callback = callbacks.borrow().get(&tab_id).cloned();
+    if let Some(cb) = callback {
+        cb();
+    }
+}
 
 /// Tab bar widget
 #[derive(Clone)]
@@ -135,12 +142,7 @@ impl TabBar {
         let close_callbacks = Rc::clone(&self.on_close_callbacks);
         let tab_id = id;
         close_button.connect_clicked(move |_| {
-            // Take the callback out of the map so the borrow is released before
-            // invoking it — the callback calls remove_tab() which needs borrow_mut.
-            let callback = close_callbacks.borrow_mut().remove(&tab_id);
-            if let Some(cb) = callback {
-                cb();
-            }
+            invoke_tab_callback(&close_callbacks, tab_id);
         });
 
         // Set up tab click via GestureClick (left button)
@@ -158,9 +160,7 @@ impl TabBar {
             tab_widget_click.add_css_class("active");
             *active_tab.borrow_mut() = Some(tab_id);
 
-            if let Some(callback) = click_callbacks.borrow().get(&tab_id) {
-                callback();
-            }
+            invoke_tab_callback(&click_callbacks, tab_id);
             gesture.set_state(gtk4::EventSequenceState::Claimed);
         });
         tab_widget.add_controller(click_gesture);
@@ -369,14 +369,14 @@ impl TabBar {
     pub fn set_on_close<F: Fn() + 'static>(&self, id: u64, callback: F) {
         self.on_close_callbacks
             .borrow_mut()
-            .insert(id, Box::new(callback));
+            .insert(id, Rc::new(callback));
     }
 
     /// Set callback for tab click
     pub fn set_on_click<F: Fn() + 'static>(&self, id: u64, callback: F) {
         self.on_click_callbacks
             .borrow_mut()
-            .insert(id, Box::new(callback));
+            .insert(id, Rc::new(callback));
     }
 
     /// Set callback for tab rename (from context menu)
@@ -482,5 +482,49 @@ impl TabBar {
 impl Default for TabBar {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn invoke_tab_callback_keeps_entry_for_canceled_close() {
+        let callbacks: TabCallbackMap = Rc::new(RefCell::new(HashMap::new()));
+        let hits = Rc::new(Cell::new(0usize));
+        let hits_cb = Rc::clone(&hits);
+        callbacks.borrow_mut().insert(
+            7,
+            Rc::new(move || {
+                hits_cb.set(hits_cb.get() + 1);
+            }),
+        );
+
+        invoke_tab_callback(&callbacks, 7);
+        invoke_tab_callback(&callbacks, 7);
+        assert_eq!(hits.get(), 2);
+        assert!(callbacks.borrow().contains_key(&7));
+    }
+
+    #[test]
+    fn invoke_tab_callback_allows_reentrant_removal() {
+        let callbacks: TabCallbackMap = Rc::new(RefCell::new(HashMap::new()));
+        let callbacks_cb = Rc::clone(&callbacks);
+        let hits = Rc::new(Cell::new(0usize));
+        let hits_cb = Rc::clone(&hits);
+        callbacks.borrow_mut().insert(
+            42,
+            Rc::new(move || {
+                hits_cb.set(hits_cb.get() + 1);
+                callbacks_cb.borrow_mut().remove(&42);
+            }),
+        );
+
+        invoke_tab_callback(&callbacks, 42);
+        invoke_tab_callback(&callbacks, 42);
+        assert_eq!(hits.get(), 1);
+        assert!(!callbacks.borrow().contains_key(&42));
     }
 }
