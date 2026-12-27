@@ -21,5 +21,5 @@ pub use cterm_proto::proto::SshParams;
 pub use daemon_events::{DaemonEventListener, DaemonEventTarget};
 pub use error::{is_data_loss_status, ClientError};
 pub use remote_manager::RemoteManager;
-pub use session::SessionHandle;
+pub use session::{run_event_stream_loop, SessionHandle};
 pub use socket::{default_socket_path, pid_file_path};

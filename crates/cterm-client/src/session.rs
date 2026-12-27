@@ -477,3 +477,164 @@ impl SessionHandle {
             .ok_or_else(|| crate::error::ClientError::SessionNotFound(self.session_id.clone()))
     }
 }
+
+/// Drive a daemon event stream, resubscribing on `DATA_LOSS` lag errors (with
+/// backoff after consecutive lags) and terminating on clean EOF, non-lag
+/// errors, or when the handler returns `ControlFlow::Break(())`.
+pub async fn run_event_stream_loop<T, S, E, FOpen, FutOpen, FHandle, FutHandle>(
+    mut open_stream: FOpen,
+    mut on_event: FHandle,
+) where
+    S: tokio_stream::Stream<Item = std::result::Result<T, tonic::Status>> + Unpin,
+    E: std::fmt::Display,
+    FOpen: FnMut() -> FutOpen,
+    FutOpen: std::future::Future<Output = std::result::Result<S, E>>,
+    FHandle: FnMut(T) -> FutHandle,
+    FutHandle: std::future::Future<Output = std::ops::ControlFlow<()>>,
+{
+    use tokio_stream::StreamExt;
+
+    let mut consecutive_lags = 0u32;
+    'events: loop {
+        match open_stream().await {
+            Ok(mut stream) => {
+                loop {
+                    let Some(result) = stream.next().await else {
+                        break 'events;
+                    };
+                    match result {
+                        Ok(event) => {
+                            consecutive_lags = 0;
+                            if on_event(event).await.is_break() {
+                                break 'events;
+                            }
+                        }
+                        Err(error) if crate::is_data_loss_status(&error) => {
+                            log::warn!("Daemon event stream lagged ({error}); resubscribing");
+                            consecutive_lags = consecutive_lags.saturating_add(1);
+                            break;
+                        }
+                        Err(error) => {
+                            log::warn!("Daemon event stream error: {error}");
+                            break 'events;
+                        }
+                    }
+                }
+                if consecutive_lags >= 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+            Err(error) => {
+                log::warn!("Failed to start daemon event stream: {error}");
+                break 'events;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::ControlFlow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn event_stream_loop_stops_on_clean_eof() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let mut seen = Vec::new();
+        let opens_clone = Arc::clone(&opens);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_event_stream_loop(
+                || {
+                    let n = opens_clone.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(n, 0, "clean EOF must not resubscribe");
+                        Ok::<_, tonic::Status>(tokio_stream::iter(vec![Ok(1)]))
+                    }
+                },
+                |event| {
+                    seen.push(event);
+                    async { ControlFlow::Continue(()) }
+                },
+            ),
+        )
+        .await
+        .expect("event loop spun on clean EOF");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(seen, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn event_stream_loop_resubscribes_on_data_loss_then_stops_on_eof() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let mut seen = Vec::new();
+        let opens_clone = Arc::clone(&opens);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_event_stream_loop(
+                || {
+                    let n = opens_clone.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let items = match n {
+                            0 => vec![Ok(1), Err(tonic::Status::data_loss("lagged"))],
+                            1 => vec![Ok(2)],
+                            other => panic!("unexpected resubscribe #{other}"),
+                        };
+                        Ok::<_, tonic::Status>(tokio_stream::iter(items))
+                    }
+                },
+                |event| {
+                    seen.push(event);
+                    async { ControlFlow::Continue(()) }
+                },
+            ),
+        )
+        .await
+        .expect("event loop hung");
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(seen, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn event_stream_loop_stops_on_non_lag_error_and_handler_break() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_clone = Arc::clone(&opens);
+        run_event_stream_loop(
+            || {
+                opens_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok::<_, tonic::Status>(tokio_stream::iter(vec![Err::<i32, _>(
+                        tonic::Status::unavailable("down"),
+                    )]))
+                }
+            },
+            |_| async { ControlFlow::Continue(()) },
+        )
+        .await;
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let mut seen = Vec::new();
+        let opens_clone = Arc::clone(&opens);
+        run_event_stream_loop(
+            || {
+                opens_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok::<_, tonic::Status>(tokio_stream::iter(vec![
+                        Ok(1),
+                        Err(tonic::Status::data_loss("should not be reached")),
+                    ]))
+                }
+            },
+            |event| {
+                seen.push(event);
+                async { ControlFlow::Break(()) }
+            },
+        )
+        .await;
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(seen, vec![1]);
+    }
+}

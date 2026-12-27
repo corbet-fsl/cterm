@@ -6091,100 +6091,82 @@ async fn run_daemon_io_loop(
     let event_session = session.clone();
     let exit_notify_event = std::sync::Arc::clone(&exit_notify);
     let event_task = tokio::spawn(async move {
-        let mut consecutive_lags = 0u32;
-        'events: loop {
-            match event_session.stream_events().await {
-                Ok(mut stream) => {
-                    use futures::StreamExt;
-                    while let Some(result) = stream.next().await {
-                        match result {
-                            Ok(event) => {
-                                consecutive_lags = 0;
-                                match event.event {
-                                    Some(cterm_proto::proto::terminal_event::Event::ProcessExited(_)) => {
-                                        log::info!("Daemon reports process exited");
-                                        exit_notify_event.notify_one();
-                                        break 'events;
-                                    }
-                                    Some(cterm_proto::proto::terminal_event::Event::SessionPrompt(
-                                        prompt,
-                                    )) => {
-                                        // Show a native modal dialog (off the async worker), then send
-                                        // the user's reply back to the daemon.
-                                        let p = prompt.clone();
-                                        let (accept, secret) = tokio::task::spawn_blocking(move || {
-                                            crate::ssh_prompt::show_ssh_prompt(&p)
-                                        })
-                                        .await
-                                        .unwrap_or((false, None));
-                                        let _ = event_session
-                                            .respond_prompt(&prompt.prompt_id, accept, secret)
-                                            .await;
-                                    }
-                                    Some(
-                                        cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(
-                                            prompt,
-                                        ),
-                                    ) => {
-                                        let request_id = prompt.request_id;
-                                        let posted = post_tty_file_transfer_prompt(
-                                            hwnd,
-                                            source_id,
-                                            event_session.session_id().to_string(),
-                                            event_session.hostname().to_string(),
-                                            prompt,
-                                        );
-                                        let decision = tokio::time::timeout_at(
-                                            tokio::time::Instant::from_std(posted.expires_at),
-                                            posted.decision_rx,
-                                        )
-                                        .await
-                                        .ok()
-                                        .and_then(Result::ok)
-                                        .unwrap_or(false);
-                                        if let Some(token) = posted.token {
-                                            tty_file_transfer_prompt_registry().cancel_token(hwnd, token);
-                                        }
-                                        match event_session
-                                            .respond_tty_file_transfer_approval(request_id, decision)
-                                            .await
-                                        {
-                                            Ok(true) => {}
-                                            Ok(false) => log::warn!(
-                                                "OSC 5113 approval {} was already expired or unknown",
-                                                request_id
-                                            ),
-                                            Err(error) => log::warn!(
-                                                "Failed to answer OSC 5113 approval {}: {}",
-                                                request_id,
-                                                error
-                                            ),
-                                        }
-                                    }
-                                    _ => {}
-                                }
+        let open_session = event_session.clone();
+        cterm_client::run_event_stream_loop(
+            move || {
+                let open_session = open_session.clone();
+                async move { open_session.stream_events().await }
+            },
+            move |event| {
+                let event_session = event_session.clone();
+                let exit_notify_event = std::sync::Arc::clone(&exit_notify_event);
+                async move {
+                    match event.event {
+                        Some(cterm_proto::proto::terminal_event::Event::ProcessExited(_)) => {
+                            log::info!("Daemon reports process exited");
+                            exit_notify_event.notify_one();
+                            return std::ops::ControlFlow::Break(());
+                        }
+                        Some(cterm_proto::proto::terminal_event::Event::SessionPrompt(prompt)) => {
+                            // Show a native modal dialog (off the async worker), then send
+                            // the user's reply back to the daemon.
+                            let p = prompt.clone();
+                            let (accept, secret) = tokio::task::spawn_blocking(move || {
+                                crate::ssh_prompt::show_ssh_prompt(&p)
+                            })
+                            .await
+                            .unwrap_or((false, None));
+                            let _ = event_session
+                                .respond_prompt(&prompt.prompt_id, accept, secret)
+                                .await;
+                        }
+                        Some(
+                            cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(
+                                prompt,
+                            ),
+                        ) => {
+                            let request_id = prompt.request_id;
+                            let posted = post_tty_file_transfer_prompt(
+                                hwnd,
+                                source_id,
+                                event_session.session_id().to_string(),
+                                event_session.hostname().to_string(),
+                                prompt,
+                            );
+                            let decision = tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(posted.expires_at),
+                                posted.decision_rx,
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(false);
+                            if let Some(token) = posted.token {
+                                tty_file_transfer_prompt_registry().cancel_token(hwnd, token);
                             }
-                            Err(error) if cterm_client::is_data_loss_status(&error) => {
-                                log::warn!("Daemon event stream lagged ({error}); resubscribing");
-                                consecutive_lags = consecutive_lags.saturating_add(1);
-                                break;
-                            }
-                            Err(error) => {
-                                log::warn!("Daemon event stream error: {error}");
-                                break 'events;
+                            match event_session
+                                .respond_tty_file_transfer_approval(request_id, decision)
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => log::warn!(
+                                    "OSC 5113 approval {} was already expired or unknown",
+                                    request_id
+                                ),
+                                Err(error) => log::warn!(
+                                    "Failed to answer OSC 5113 approval {}: {}",
+                                    request_id,
+                                    error
+                                ),
                             }
                         }
+                        _ => {}
                     }
-                    if consecutive_lags >= 2 {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
+                    std::ops::ControlFlow::Continue(())
                 }
-                Err(e) => {
-                    log::warn!("Failed to start daemon event stream: {}", e);
-                    break 'events;
-                }
-            }
-        }
+            },
+        )
+        .await;
     });
 
     // Read output stream, cancellable by process exit notification.
