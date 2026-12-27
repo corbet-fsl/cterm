@@ -160,9 +160,9 @@ impl<T> PaneSet<T> {
     where
         F: Fn(&T) -> Widget,
     {
-        if let Some(child) = container.first_child() {
+        while let Some(child) = container.first_child() {
             container.remove(&child);
-            drop(child);
+            detach_tree(&child);
         }
 
         self.update_styles(&widget_for);
@@ -195,6 +195,21 @@ impl<T> PaneSet<T> {
 
 fn model_bounds() -> PaneRect {
     PaneRect::new(0, 0, LAYOUT_UNITS, LAYOUT_UNITS)
+}
+
+fn detach_tree(widget: &Widget) {
+    if let Ok(paned) = widget.clone().downcast::<Paned>() {
+        let start = paned.start_child();
+        let end = paned.end_child();
+        paned.set_start_child(None::<&Widget>);
+        paned.set_end_child(None::<&Widget>);
+        if let Some(child) = start {
+            detach_tree(&child);
+        }
+        if let Some(child) = end {
+            detach_tree(&child);
+        }
+    }
 }
 
 fn build_tree<T, F>(
