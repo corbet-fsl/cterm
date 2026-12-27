@@ -10,6 +10,7 @@ is omitted for readability.
 ## [Unreleased]
 
 ### Fixed
+
 - OSC 52 clipboard writes now bypass VTE's 8 KB OSC buffer via a bounded
   pre-VTE interceptor (4 MiB cap), accept unpadded base64, and treat empty
   payloads as clipboard clears.
@@ -51,8 +52,33 @@ is omitted for readability.
 - GTK: typing in Quick Open (or another text field inside the window) and
   navigating open menus, focusable buttons, or visible Quick Open results
   are no longer redirected to the terminal.
+- A bare modifier key no longer jumps a scrolled-back view to the bottom.
+- GTK and macOS tab synchronization reconnects after daemon stream failures
+  and refreshes session membership and metadata to recover missed events.
+  Daemon event-buffer overflow now reports data loss instead of silently
+  leaving clients out of sync; GTK listeners stop when their window closes.
+- Mirrored session changes locate inactive split panes, remove only the
+  affected pane, and restore shell titles when a custom title is cleared.
+  New split sessions are marked as owned before reaching the UI, preventing
+  the event listener from opening a duplicate tab and stealing focus.
+  GTK mirrored tabs retain the daemon's initial screen snapshot.
+- Streamed OSC 1337 interception now replays incomplete, cancelled, and
+  oversized sequences atomically instead of leaving the VTE parser inside a
+  partial control string. Large replay and decoded-transfer spill files are
+  unique and private, and failed receptions remove their temporary storage.
+- Windows file-transfer hardlinks are created from retained source and
+  destination handles, preserving private staging and ancestor-rename safety.
+- Kitty OSC 72 drag-source locality is decided from the machine id cached at
+  session construction instead of re-reading `/etc/machine-id` on every
+  check, so aborts and resets cannot flip a peer between same-machine and
+  remote mid-drag; unknown local ids stay fail-closed behind exact-token
+  approval, and the unit tests pin both localities with fixed hashes instead
+  of depending on the host's `/etc/machine-id`.
+- `cterm-headless` transfer-policy test imports are gated to Unix so the
+  crate's unit tests also compile on Windows targets.
 
 ### Added
+
 - Same-TTY transfer pre-authorization (decided policy, condition 1):
   `cterm transfer --allow-once --session <id>` mints a single-use skip
   for the next matching transfer (or one exact `--transfer-id`), with
@@ -432,33 +458,8 @@ is omitted for readability.
   still always prompt; flipping any default needs Julian (see
   `docs/transfer-bypass-policy.md`, whose 5 open questions stay open).
 
-### Fixed
-- A bare modifier key no longer jumps a scrolled-back view to the bottom.
-- GTK and macOS tab synchronization reconnects after daemon stream failures
-  and refreshes session membership and metadata to recover missed events.
-  Daemon event-buffer overflow now reports data loss instead of silently
-  leaving clients out of sync; GTK listeners stop when their window closes.
-- Mirrored session changes locate inactive split panes, remove only the
-  affected pane, and restore shell titles when a custom title is cleared.
-  New split sessions are marked as owned before reaching the UI, preventing
-  the event listener from opening a duplicate tab and stealing focus.
-  GTK mirrored tabs retain the daemon's initial screen snapshot.
-- Streamed OSC 1337 interception now replays incomplete, cancelled, and
-  oversized sequences atomically instead of leaving the VTE parser inside a
-  partial control string. Large replay and decoded-transfer spill files are
-  unique and private, and failed receptions remove their temporary storage.
-- Windows file-transfer hardlinks are created from retained source and
-  destination handles, preserving private staging and ancestor-rename safety.
-- Kitty OSC 72 drag-source locality is decided from the machine id cached at
-  session construction instead of re-reading `/etc/machine-id` on every
-  check, so aborts and resets cannot flip a peer between same-machine and
-  remote mid-drag; unknown local ids stay fail-closed behind exact-token
-  approval, and the unit tests pin both localities with fixed hashes instead
-  of depending on the host's `/etc/machine-id`.
-- `cterm-headless` transfer-policy test imports are gated to Unix so the
-  crate's unit tests also compile on Windows targets.
-
 ### Security
+
 - Plugin package files are size-checked before allocation, read through a
   strict `limit + 1` bound, and rejected if their length changes during the
   read.
