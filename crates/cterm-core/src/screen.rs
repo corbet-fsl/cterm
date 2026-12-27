@@ -1025,6 +1025,10 @@ pub struct Screen {
     find_matches: Vec<SearchResult>,
     /// Index into `find_matches` of the active (navigated-to) match.
     find_active: Option<usize>,
+    /// Scrollback lines evicted since `find_matches` was set. Matches keep
+    /// the line numbers they were found at; subtracting this gives their
+    /// current line without touching every match on each scroll.
+    find_evicted: usize,
     /// ConEmu taskbar progress (`OSC 9;4`). Sticky until removed or
     /// replaced; renderers surface it per backend.
     task_progress: TaskProgress,
@@ -1421,6 +1425,7 @@ impl Screen {
             pending_notifications: Vec::new(),
             find_matches: Vec::new(),
             find_active: None,
+            find_evicted: 0,
             task_progress: TaskProgress::None,
             command_finish_policy: CommandFinishPolicy::default(),
             command_start: None,
@@ -3279,6 +3284,10 @@ impl Screen {
 
             // Handle selection when lines are removed from scrollback
             if lines_removed > 0 {
+                if !self.find_matches.is_empty() {
+                    self.find_evicted = self.find_evicted.saturating_add(lines_removed);
+                }
+
                 if let Some(ref mut selection) = self.selection {
                     let (start, _end) = selection.ordered();
                     // If any part of the selection is in the removed lines, clear it
@@ -3522,7 +3531,11 @@ impl Screen {
             }
             ClearMode::Scrollback => {
                 self.extra_cursors.clear_positions();
+                let removed = self.scrollback.len();
                 self.scrollback.clear();
+                if removed > 0 && !self.find_matches.is_empty() {
+                    self.find_evicted = self.find_evicted.saturating_add(removed);
+                }
             }
         }
         self.dirty = true;
@@ -4024,6 +4037,7 @@ impl Screen {
         self.dirty = true;
         self.scroll_offset = 0;
         self.images.clear();
+        self.clear_find_matches();
         self.dynamic_foreground = None;
         self.dynamic_background = None;
         self.dynamic_cursor = None;
@@ -4057,12 +4071,9 @@ impl Screen {
 
         // Build the regex or prepare for simple search
         let regex_pattern = if regex {
-            match regex::RegexBuilder::new(pattern)
-                .case_insensitive(!case_sensitive)
-                .build()
-            {
-                Ok(re) => Some(re),
-                Err(_) => return results, // Invalid regex
+            match Self::find_regex(pattern, case_sensitive) {
+                Some(re) => Some(re),
+                None => return results, // Invalid regex
             }
         } else {
             None
@@ -4117,6 +4128,19 @@ impl Screen {
         results
     }
 
+    fn find_regex(pattern: &str, case_sensitive: bool) -> Option<regex::Regex> {
+        regex::RegexBuilder::new(pattern)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .ok()
+    }
+
+    /// Whether [`Screen::find`] can run `pattern`: false only for a regular
+    /// expression that does not compile.
+    pub fn find_pattern_is_valid(pattern: &str, regex: bool) -> bool {
+        !regex || Self::find_regex(pattern, true).is_some()
+    }
+
     /// Row text plus a byte-offset to cell-column map, mirroring
     /// `Row::write_text_to` (wide/multicell spacers skipped, so every text
     /// byte lands on its lead cell). Lets match byte ranges convert to cell
@@ -4144,25 +4168,45 @@ impl Screen {
     pub fn set_find_matches(&mut self, matches: Vec<SearchResult>) {
         self.find_active = if matches.is_empty() { None } else { Some(0) };
         self.find_matches = matches;
+        self.find_evicted = 0;
         self.dirty = true;
+    }
+
+    /// Make the match at `index` of [`Screen::find_match_list`] the active one.
+    pub fn set_find_active(&mut self, index: usize) {
+        if index < self.find_matches.len() {
+            self.find_active = Some(index);
+            self.dirty = true;
+        }
+    }
+
+    /// Index of the active match within [`Screen::find_match_list`].
+    pub fn find_active_index(&self) -> Option<usize> {
+        self.find_active
     }
 
     /// Drop stored find matches (next find repopulates).
     pub fn clear_find_matches(&mut self) {
         self.find_matches.clear();
         self.find_active = None;
+        self.find_evicted = 0;
         self.dirty = true;
     }
 
-    /// Stored find matches in highlight order.
+    /// Stored find matches in highlight order, with the line numbers they had
+    /// when they were stored.
     pub fn find_match_list(&self) -> &[SearchResult] {
         &self.find_matches
     }
 
-    /// Currently active (navigated-to) find match, if any.
-    pub fn active_find_match(&self) -> Option<&SearchResult> {
-        self.find_active
-            .and_then(|index| self.find_matches.get(index))
+    /// Currently active (navigated-to) find match, if any, at its current
+    /// line. `None` once its line has left the scrollback.
+    pub fn active_find_match(&self) -> Option<SearchResult> {
+        let found = self.find_matches.get(self.find_active?)?;
+        Some(SearchResult {
+            line: found.line.checked_sub(self.find_evicted)?,
+            ..found.clone()
+        })
     }
 
     /// Advance the active match, wrapping around. Returns false when empty.
@@ -4193,13 +4237,16 @@ impl Screen {
 
     /// Highlight state of one absolute-line cell: `Some(true)` for the
     /// active match, `Some(false)` for any other match, `None` otherwise.
-    /// Linear scan; match lists are small in practice (bounded by the
-    /// buffer they were searched from).
+    /// Matches are ordered by line (as [`Screen::find`] returns them), so the
+    /// line is located by binary search: this runs for every drawn cell and a
+    /// one-letter query can match most of the scrollback.
     pub fn find_match_at(&self, line: usize, col: usize) -> Option<bool> {
         let mut found = None;
-        for (index, m) in self.find_matches.iter().enumerate() {
-            if m.line != line {
-                continue;
+        let stored_line = line.checked_add(self.find_evicted)?;
+        let first = self.find_matches.partition_point(|m| m.line < stored_line);
+        for (index, m) in self.find_matches.iter().enumerate().skip(first) {
+            if m.line != stored_line {
+                break;
             }
             if col >= m.col && col < m.col.saturating_add(m.len.max(1)) {
                 if self.find_active == Some(index) {
@@ -4252,7 +4299,8 @@ impl Screen {
             });
         }
         if let Some(re) = regex_pattern {
-            for m in re.find_iter(line_text) {
+            // Empty matches (`x*`, `^`) have no cells to show.
+            for m in re.find_iter(line_text).filter(|m| !m.is_empty()) {
                 push_match(cell_map, line_idx, m.start(), m.len(), results);
             }
         } else {
@@ -4269,7 +4317,13 @@ impl Screen {
             while let Some(pos) = search_text[start..].find(pattern) {
                 let byte_start = start + pos;
                 push_match(cell_map, line_idx, byte_start, pattern.len(), results);
-                start = byte_start + 1;
+                // Step one character, not one byte: the next slice must
+                // start on a boundary. Overlapping matches still count.
+                start = byte_start
+                    + search_text[byte_start..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
             }
         }
     }
@@ -5609,6 +5663,101 @@ mod tests {
         screen.clear_find_matches();
         assert_eq!(screen.find_match_at(0, 0), None);
         assert!(!screen.find_next());
+    }
+
+    fn screen_with_lines(text: &[&str]) -> Screen {
+        let mut screen = Screen::new(
+            20,
+            3,
+            ScreenConfig {
+                scrollback_lines: 4,
+            },
+        );
+        for (index, line) in text.iter().enumerate() {
+            if index > 0 {
+                screen.carriage_return();
+                screen.line_feed();
+            }
+            line.chars().for_each(|c| screen.put_char(c));
+        }
+        screen
+    }
+
+    fn cells(matches: &[SearchResult]) -> Vec<(usize, usize, usize)> {
+        matches.iter().map(|m| (m.line, m.col, m.len)).collect()
+    }
+
+    #[test]
+    fn find_handles_multibyte_and_overlapping_queries() {
+        let screen = screen_with_lines(&["ééé aaa"]);
+        assert_eq!(
+            cells(&screen.find("éé", false, false)),
+            [(0, 0, 2), (0, 1, 2)]
+        );
+        assert_eq!(cells(&screen.find("É", false, false)).len(), 3);
+        assert_eq!(
+            cells(&screen.find("aa", true, false)),
+            [(0, 4, 2), (0, 5, 2)]
+        );
+    }
+
+    #[test]
+    fn find_skips_empty_regex_matches_and_reports_bad_patterns() {
+        let screen = screen_with_lines(&["abc b"]);
+        assert_eq!(cells(&screen.find("x*", false, true)), []);
+        assert_eq!(
+            cells(&screen.find("b*", false, true)),
+            [(0, 1, 1), (0, 4, 1)]
+        );
+        assert_eq!(cells(&screen.find("(", false, true)), []);
+        assert!(!Screen::find_pattern_is_valid("(", true));
+        assert!(Screen::find_pattern_is_valid("(", false));
+        assert!(Screen::find_pattern_is_valid("a+", true));
+    }
+
+    #[test]
+    fn find_matches_follow_their_text_when_scrollback_evicts_lines() {
+        // Three rows plus four lines of scrollback: the buffer is full.
+        let mut screen = screen_with_lines(&["a", "b", "needle", "d", "needle", "f", "g"]);
+        let matches = screen.find("needle", false, false);
+        assert_eq!(cells(&matches), [(2, 0, 6), (4, 0, 6)]);
+        screen.set_find_matches(matches);
+        screen.set_find_active(1);
+        assert_eq!(screen.find_active_index(), Some(1));
+
+        screen.carriage_return();
+        screen.line_feed();
+        assert_eq!(screen.active_find_match().map(|m| m.line), Some(3));
+        assert_eq!(screen.find_match_at(3, 0), Some(true));
+        assert_eq!(screen.find_match_at(1, 0), Some(false));
+        assert_eq!(screen.find_match_at(4, 0), None);
+
+        // Evict the lines holding both matches.
+        for _ in 0..4 {
+            screen.line_feed();
+        }
+        assert!(screen.active_find_match().is_none());
+        assert!((0..screen.total_lines()).all(|line| screen.find_match_at(line, 0).is_none()));
+    }
+
+    #[test]
+    fn find_matches_survive_scrollback_clear_and_drop_on_reset() {
+        let mut screen = screen_with_lines(&["needle", "b", "c", "d", "needle", "f"]);
+        let matches = screen.find("needle", false, false);
+        assert_eq!(cells(&matches), [(0, 0, 6), (4, 0, 6)]);
+        screen.set_find_matches(matches);
+        screen.set_find_active(1);
+
+        screen.clear(ClearMode::Scrollback);
+        assert_eq!(screen.active_find_match().map(|m| m.line), Some(1));
+        assert_eq!(screen.find_match_at(1, 0), Some(true));
+        assert_eq!(screen.find_match_at(0, 0), None);
+        assert_eq!(screen.find_match_at(4, 0), None);
+
+        screen.reset();
+        assert!(screen.find_match_list().is_empty());
+        assert!(screen.active_find_match().is_none());
+        assert_eq!(screen.find_match_at(1, 0), None);
     }
 
     fn enabled_command_finish_policy() -> crate::notifications::CommandFinishPolicy {
