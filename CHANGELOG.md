@@ -10,6 +10,8 @@ is omitted for readability.
 ## [Unreleased]
 
 ### Fixed
+- Resizing the terminal now preserves visible rows below the cursor instead of
+  discarding them and pulling scrollback down.
 - `Screen::images` now enforces entry and unique-byte quotas and clears visible
   images on `CSI 2 J`; OSC 1337 streaming transfers enforce size caps (and
   reject oversized `inline=1` payloads before reading into memory) and remove

@@ -2945,7 +2945,13 @@ impl Screen {
 
         let old_cursor_line = old_scrollback_len + self.cursor.row;
         let (cursor_line, cursor_col) = reflowed.map_position(old_cursor_line, self.cursor.col);
-        let viewport_start = cursor_line.saturating_sub(height.saturating_sub(1));
+        let content_end = reflowed
+            .rows
+            .iter()
+            .rposition(|row| !row.is_all_empty())
+            .map_or(0, |index| index + 1)
+            .max(cursor_line + 1);
+        let viewport_start = content_end.saturating_sub(height).min(cursor_line);
         let viewport_end = viewport_start + height;
         if reflowed.rows.len() < viewport_end {
             reflowed.rows.resize_with(viewport_end, || Row::new(width));
@@ -6506,6 +6512,37 @@ mod tests {
         assert_eq!(screen.grid()[0].text(), "1");
         assert_eq!(screen.grid()[3].text(), "4");
         assert_eq!(screen.cursor.row, 3);
+    }
+
+    #[test]
+    fn resize_preserves_visible_rows_below_cursor() {
+        let mut screen = Screen::new(10, 4, ScreenConfig::default());
+        for (idx, line) in ["S0", "S1", "L0", "L1", "L2", "L3"].iter().enumerate() {
+            for c in line.chars() {
+                screen.put_char(c);
+            }
+            if idx < 5 {
+                screen.carriage_return();
+                screen.line_feed();
+            }
+        }
+        screen.move_cursor(1, 0);
+
+        screen.resize(12, 4);
+        assert_eq!(screen.scrollback().len(), 2);
+        assert_eq!(screen.scrollback()[0].text(), "S0");
+        assert_eq!(screen.scrollback()[1].text(), "S1");
+        assert_eq!(screen.grid()[0].text(), "L0");
+        assert_eq!(screen.grid()[1].text(), "L1");
+        assert_eq!(screen.grid()[2].text(), "L2");
+        assert_eq!(screen.grid()[3].text(), "L3");
+        assert_eq!(screen.cursor.row, 1);
+
+        screen.move_cursor(0, 0);
+        screen.resize(12, 2);
+        assert_eq!(screen.cursor.row, 0);
+        assert_eq!(screen.grid()[0].text(), "L0");
+        assert_eq!(screen.grid()[1].text(), "L1");
     }
 
     #[test]
