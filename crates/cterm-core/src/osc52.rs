@@ -121,10 +121,14 @@ impl Osc52Interceptor {
                         self.state = State::Capturing;
                         self.buffer.clear();
                         self.overflowed = false;
+                        // Emit CAN so VTE leaves any unterminated OSC/DCS/APC
+                        // string back to Ground instead of swallowing output
+                        // that follows this intercepted OSC 52 sequence.
+                        InterceptorResult::Forward(ForwardBytes::one(0x18))
                     } else {
                         self.state = State::Prefix(matched + 1);
+                        InterceptorResult::Swallow
                     }
-                    InterceptorResult::Swallow
                 } else if byte == 0x1b {
                     self.state = State::Escape;
                     InterceptorResult::Forward(ForwardBytes::from_prefix(matched, None))
@@ -297,7 +301,7 @@ mod tests {
 
         assert_eq!(
             whole.forwarded,
-            b"before\x1b[31m\x1b]0;title\x07\x1b]5522;x\x1b\\\x1b]520;y\x07\x1b[0m\x18after"
+            b"before\x1b[31m\x1b]0;title\x07\x1b]5522;x\x1b\\\x1b]520;y\x07\x18\x18\x1b[0m\x18\x18after"
         );
         let mut expected_capture = b"c;".to_vec();
         expected_capture.extend_from_slice(large_b64.as_bytes());
@@ -312,7 +316,7 @@ mod tests {
 
         let result = run(&input, 4096);
         assert!(result.captured.is_empty());
-        assert_eq!(result.forwarded, b"OK");
+        assert_eq!(result.forwarded, b"\x18OK");
     }
 
     #[test]

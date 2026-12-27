@@ -7163,4 +7163,56 @@ mod tests {
         assert!(screen.take_clipboard_ops().is_empty());
         assert_eq!(screen.grid().row(0).unwrap().text(), "OK");
     }
+
+    #[test]
+    fn test_osc52_interrupting_unterminated_osc_or_dcs_does_not_wedge_vte() {
+        use crate::osc52::MAX_OSC52_PAYLOAD_BYTES;
+        use crate::screen::{ClipboardOperation, ClipboardSelection};
+
+        let cases: &[(&[u8], bool)] = &[
+            (b"\x1b]0;title\x1b]52;c;YQ\x07after", true),
+            (b"\x1b]0;title\x1b]52;c;YQ\x1b\\after", true),
+            (b"\x1bP1$q\x1b]52;c;YQ\x07after", false),
+        ];
+
+        for &(input, check_empty_title) in cases {
+            for chunk_size in [input.len(), 1] {
+                let mut screen = make_screen();
+                let mut parser = Parser::new();
+                for chunk in input.chunks(chunk_size) {
+                    parser.parse(&mut screen, chunk);
+                }
+                let ops = screen.take_clipboard_ops();
+                assert_eq!(ops.len(), 1, "chunk_size={chunk_size}, input={input:?}");
+                assert!(matches!(
+                    &ops[0],
+                    ClipboardOperation::Set {
+                        selection: ClipboardSelection::Clipboard,
+                        data,
+                    } if data == b"a"
+                ));
+                if check_empty_title {
+                    assert_eq!(
+                        screen.title, "title",
+                        "OSC 0 must terminate before trailing text (chunk_size={chunk_size})"
+                    );
+                }
+                assert_eq!(
+                    screen.grid().row(0).unwrap().text(),
+                    "after",
+                    "chunk_size={chunk_size}, input={input:?}"
+                );
+            }
+        }
+
+        let mut oversized = b"\x1b]0;title\x1b]52;c;".to_vec();
+        oversized.extend(std::iter::repeat_n(b'A', MAX_OSC52_PAYLOAD_BYTES + 16));
+        oversized.extend_from_slice(b"\x07after");
+        let mut screen = make_screen();
+        let mut parser = Parser::new();
+        parser.parse(&mut screen, &oversized);
+        assert!(screen.take_clipboard_ops().is_empty());
+        assert_eq!(screen.title, "title");
+        assert_eq!(screen.grid().row(0).unwrap().text(), "after");
+    }
 }
