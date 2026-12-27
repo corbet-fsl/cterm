@@ -186,6 +186,7 @@ impl ShortcutManager {
 
         // Zoom shortcuts
         self.bind(Shortcut::ctrl(KeyCode::Equals), Action::ZoomIn);
+        self.bind_extra(Shortcut::ctrl_shift(KeyCode::Equals), Action::ZoomIn);
         self.bind(Shortcut::ctrl(KeyCode::Minus), Action::ZoomOut);
         self.bind(Shortcut::ctrl(KeyCode::Key0), Action::ZoomReset);
 
@@ -586,5 +587,22 @@ mod tests {
             manager.match_event(KeyCode::Enter, Modifiers::CTRL | Modifiers::SHIFT),
             Some(&Action::TogglePaneZoom)
         );
+    }
+
+    #[test]
+    fn zoom_in_matches_ctrl_equals_and_ctrl_shift_equals() {
+        for manager in [
+            ShortcutManager::new(),
+            ShortcutManager::from_config(&ShortcutsConfig::default()),
+        ] {
+            assert_eq!(
+                manager.match_event(KeyCode::Equals, Modifiers::CTRL),
+                Some(&Action::ZoomIn)
+            );
+            assert_eq!(
+                manager.match_event(KeyCode::Equals, Modifiers::CTRL | Modifiers::SHIFT),
+                Some(&Action::ZoomIn)
+            );
+        }
     }
 }
