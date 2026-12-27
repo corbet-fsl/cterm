@@ -23,6 +23,7 @@ pub mod mouse;
 mod multiple_cursors;
 pub mod notifications;
 mod osc1337;
+mod osc52;
 pub mod parser;
 pub mod pointer_shape;
 pub mod pty;

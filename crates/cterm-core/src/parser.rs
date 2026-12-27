@@ -31,14 +31,16 @@ use crate::notifications::{
     MAX_SOUND_NAME_BYTES,
 };
 use crate::osc1337::{InterceptorResult, Osc1337Interceptor};
+use crate::osc52::{
+    apply_osc52, apply_osc52_raw, InterceptorResult as Osc52InterceptorResult, Osc52Interceptor,
+};
 use crate::pointer_shape::{PointerShape, DEFAULT_POINTER_CSS, GRABBED_POINTER_CSS};
 #[cfg(test)]
 use crate::screen::DesktopNotificationAction;
 use crate::screen::{
-    AttributeChangeExtent, ClearMode, ClipboardOperation, ClipboardSelection, ColorQuery,
-    CursorStyle, DesktopNotification, KittyColorKey, KittyColorSetting, KittyQueryField,
-    LineClearMode, MouseEncoding, MouseMode, NotificationUrgency, Screen, MAX_OSC21_FIELDS,
-    MAX_OSC21_KEY_LEN,
+    AttributeChangeExtent, ClearMode, ColorQuery, CursorStyle, DesktopNotification, KittyColorKey,
+    KittyColorSetting, KittyQueryField, LineClearMode, MouseEncoding, MouseMode,
+    NotificationUrgency, Screen, MAX_OSC21_FIELDS, MAX_OSC21_KEY_LEN,
 };
 use crate::sixel::{
     SixelDecoder, SixelDecoderConfig, SixelImage, DEFAULT_SIXEL_MAX_BYTES, MAX_SIXEL_COLORS,
@@ -257,6 +259,8 @@ pub struct Parser {
     saved_safe_modes: Option<SafeModeSnapshot>,
     /// Bounded, all-or-none interceptor for streaming OSC 1337 File sequences.
     osc_1337: Osc1337Interceptor,
+    /// Bounded pre-VTE interceptor for OSC 52 clipboard sequences.
+    osc_52: Osc52Interceptor,
     /// In-progress chunked Kitty OSC 99 notification.
     kitty_notification: KittyNotificationBuilder,
     /// Chunk metadata for Kitty OSC 72 drag-and-drop commands.
@@ -286,6 +290,7 @@ impl Parser {
             saved_dec_modes: HashMap::new(),
             saved_safe_modes: None,
             osc_1337: Osc1337Interceptor::new(),
+            osc_52: Osc52Interceptor::new(),
             kitty_notification: KittyNotificationBuilder::default(),
             kitty_dnd: DndProtocolState::default(),
             kitty_graphics: KittyGraphics::default(),
@@ -343,11 +348,25 @@ impl Parser {
         for byte in bytes {
             match self.kitty_graphics.advance(*byte) {
                 KittyInterceptorResult::Forward(bytes) => {
-                    self.advance_vte(screen, bytes.as_slice());
+                    self.advance_after_kitty_graphics(screen, bytes.as_slice());
                 }
                 KittyInterceptorResult::Swallow => {}
                 KittyInterceptorResult::Captured(raw) => {
                     self.kitty_graphics.handle(&raw, screen);
+                }
+            }
+        }
+    }
+
+    fn advance_after_kitty_graphics(&mut self, screen: &mut Screen, bytes: &[u8]) {
+        for &byte in bytes {
+            match self.osc_52.advance(byte) {
+                Osc52InterceptorResult::Forward(bytes) => {
+                    self.advance_vte(screen, bytes.as_slice());
+                }
+                Osc52InterceptorResult::Swallow => {}
+                Osc52InterceptorResult::Captured(raw) => {
+                    apply_osc52_raw(screen, &raw);
                 }
             }
         }
@@ -989,45 +1008,9 @@ impl vte::Perform for ScreenPerformer<'_> {
             52 => {
                 // OSC 52 ; Pc ; Pd ST
                 // Pc = clipboard selection (c=clipboard, p=primary, s=select)
-                // Pd = base64 data or ? for query
+                // Pd = base64 data, empty to clear, or ? for query
                 if params.len() >= 3 {
-                    let selection_str = std::str::from_utf8(params[1]).unwrap_or("c");
-                    let data_str = std::str::from_utf8(params[2]).unwrap_or("");
-
-                    // Parse selection - default to clipboard
-                    let selection = if selection_str.contains('p') {
-                        ClipboardSelection::Primary
-                    } else if selection_str.contains('s') {
-                        ClipboardSelection::Select
-                    } else {
-                        ClipboardSelection::Clipboard
-                    };
-
-                    if data_str == "?" {
-                        // Query clipboard
-                        log::debug!("Clipboard query for {:?}", selection);
-                        self.screen
-                            .queue_clipboard_op(ClipboardOperation::Query { selection });
-                    } else if !data_str.is_empty() {
-                        // Set clipboard - decode base64
-                        use base64::Engine;
-                        match base64::engine::general_purpose::STANDARD.decode(data_str) {
-                            Ok(decoded) => {
-                                log::debug!(
-                                    "Clipboard set {:?}: {} bytes",
-                                    selection,
-                                    decoded.len()
-                                );
-                                self.screen.queue_clipboard_op(ClipboardOperation::Set {
-                                    selection,
-                                    data: decoded,
-                                });
-                            }
-                            Err(e) => {
-                                log::warn!("Failed to decode OSC 52 base64 data: {}", e);
-                            }
-                        }
-                    }
+                    apply_osc52(self.screen, params[1], params[2]);
                 }
             }
             // Kitty rich clipboard: typed MIME reads/writes with consent.
@@ -7118,5 +7101,63 @@ mod tests {
             screen.take_pending_responses(),
             vec![b"\x1b]22;0\x1b\\".to_vec()]
         );
+    }
+
+    #[test]
+    fn test_osc52_large_payload_unpadded_and_clear() {
+        use base64::Engine;
+        use crate::osc52::MAX_OSC52_PAYLOAD_BYTES;
+        use crate::screen::{ClipboardOperation, ClipboardSelection};
+
+        let mut screen = make_screen();
+        let mut parser = Parser::new();
+
+        let payload = vec![b'Z'; 16 * 1024];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let mut seq = b"\x1b]52;c;".to_vec();
+        seq.extend_from_slice(encoded.as_bytes());
+        seq.extend_from_slice(b"\x1b\\");
+        for chunk in seq.chunks(512) {
+            parser.parse(&mut screen, chunk);
+        }
+
+        let ops = screen.take_clipboard_ops();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            ClipboardOperation::Set { selection, data } => {
+                assert_eq!(*selection, ClipboardSelection::Clipboard);
+                assert_eq!(data, &payload);
+            }
+            _ => panic!("expected clipboard set for large payload"),
+        }
+
+        parser.parse(&mut screen, b"\x1b]52;c;YQ\x1b\\");
+        let ops = screen.take_clipboard_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(
+            &ops[0],
+            ClipboardOperation::Set {
+                selection: ClipboardSelection::Clipboard,
+                data,
+            } if data == b"a"
+        ));
+
+        parser.parse(&mut screen, b"\x1b]52;p;\x07");
+        let ops = screen.take_clipboard_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(
+            &ops[0],
+            ClipboardOperation::Set {
+                selection: ClipboardSelection::Primary,
+                data,
+            } if data.is_empty()
+        ));
+
+        let mut oversized = b"\x1b]52;c;".to_vec();
+        oversized.extend(std::iter::repeat_n(b'A', MAX_OSC52_PAYLOAD_BYTES + 16));
+        oversized.extend_from_slice(b"\x1b\\OK");
+        parser.parse(&mut screen, &oversized);
+        assert!(screen.take_clipboard_ops().is_empty());
+        assert_eq!(screen.grid().row(0).unwrap().text(), "OK");
     }
 }

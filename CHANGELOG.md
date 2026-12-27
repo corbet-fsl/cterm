@@ -10,6 +10,9 @@ is omitted for readability.
 ## [Unreleased]
 
 ### Fixed
+- OSC 52 clipboard writes now bypass VTE's 8 KB OSC buffer via a bounded
+  pre-VTE interceptor (4 MiB cap), accept unpadded base64, and treat empty
+  payloads as clipboard clears.
 - Resizing the terminal now preserves visible rows below the cursor instead of
   discarding them and pulling scrollback down.
 - `Screen::images` now enforces entry and unique-byte quotas and clears visible
