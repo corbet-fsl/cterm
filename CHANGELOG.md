@@ -76,6 +76,18 @@ is omitted for readability.
   of depending on the host's `/etc/machine-id`.
 - `cterm-headless` transfer-policy test imports are gated to Unix so the
   crate's unit tests also compile on Windows targets.
+- Daemon started without `--foreground` never accepted connections: the fork
+  happened after the tokio runtime had started, leaving the child bound to
+  its socket without worker threads; the runtime is now built after
+  daemonizing.
+- Dependency update: every workspace dependency moved to its latest stable
+  release (wasmi/wasmi_wasi 2 for the plugin sandbox, with validation and
+  the same resource limits; the full lockfile refreshed).
+- Release address: the updater, the remote-daemon download, and the About
+  link now use this project's Forgejo releases
+  (`git.corbet.ch/corbet-fsl/cterm`) instead of the non-existent GitHub
+  repository.
+- Includes the original project's fixes up to its 0.0.23.
 
 ### Added
 
