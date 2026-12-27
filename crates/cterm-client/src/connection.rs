@@ -97,7 +97,7 @@ if [ -z "$CTERMD" ]; then
     if command -v jq >/dev/null 2>&1; then
       jq -r --arg name "$NAME" '.assets[]? | select(.name == $name) | .browser_download_url // empty' | head -n 1
     elif command -v python3 >/dev/null 2>&1; then
-      python3 -c 'import json, sys; target = sys.argv[1]; data = json.load(sys.stdin); print(next((a.get("browser_download_url", "") for a in data.get("assets", []) if a.get("name") == target), ""))' "$NAME"
+      python3 -c 'import json, sys; target = sys.argv[1]; data = json.load(sys.stdin); print(next((a.get("browser_download_url", "") for a in (data.get("assets") or []) if a.get("name") == target), ""))' "$NAME"
     else
       awk -v target="$NAME" '
         BEGIN {{ RS = "{{" }}
@@ -137,20 +137,20 @@ if [ -z "$CTERMD" ]; then
     https://*) ;;
     *) echo "Could not resolve HTTPS browser_download_url for $ASSET.tar.gz.sha256" >&2; exit 1;;
   esac
-  TMPDIR=$(mktemp -d)
-  trap 'rm -rf "$TMPDIR"' EXIT
+  DOWNLOAD_DIR=$(mktemp -d)
+  trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
   echo "Installing ctermd from $ASSET_URL" >&2
-  fetch "$ASSET_URL" > "$TMPDIR/$ASSET.tar.gz"
-  fetch "$SUM_URL" > "$TMPDIR/$ASSET.tar.gz.sha256"
-  EXPECTED_SUM=$(awk 'NR == 1 {{ print $1 }}' "$TMPDIR/$ASSET.tar.gz.sha256" | tr '[:upper:]' '[:lower:]')
+  fetch "$ASSET_URL" > "$DOWNLOAD_DIR/$ASSET.tar.gz"
+  fetch "$SUM_URL" > "$DOWNLOAD_DIR/$ASSET.tar.gz.sha256"
+  EXPECTED_SUM=$(awk 'NR == 1 {{ print $1 }}' "$DOWNLOAD_DIR/$ASSET.tar.gz.sha256" | tr '[:upper:]' '[:lower:]')
   case "$EXPECTED_SUM" in
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
     *) echo "Invalid SHA-256 checksum for $ASSET.tar.gz" >&2; exit 1;;
   esac
   if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SUM=$(sha256sum "$TMPDIR/$ASSET.tar.gz" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
+    ACTUAL_SUM=$(sha256sum "$DOWNLOAD_DIR/$ASSET.tar.gz" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
   elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SUM=$(shasum -a 256 "$TMPDIR/$ASSET.tar.gz" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
+    ACTUAL_SUM=$(shasum -a 256 "$DOWNLOAD_DIR/$ASSET.tar.gz" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
   else
     echo "sha256sum or shasum required to verify ctermd" >&2; exit 1
   fi
@@ -159,7 +159,7 @@ if [ -z "$CTERMD" ]; then
     exit 1
   fi
   mkdir -p "$HOME/.local/bin"
-  tar xzf "$TMPDIR/$ASSET.tar.gz" --strip-components=1 -C "$HOME/.local/bin" "$ASSET/ctermd"
+  tar xzf "$DOWNLOAD_DIR/$ASSET.tar.gz" --strip-components=1 -C "$HOME/.local/bin" "$ASSET/ctermd"
   chmod +x "$HOME/.local/bin/ctermd"
   CTERMD="$HOME/.local/bin/ctermd"
   echo "Installed ctermd to $CTERMD" >&2
@@ -1360,6 +1360,13 @@ impl tokio::io::AsyncWrite for SshChannelIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_setup_leaves_the_exported_tmpdir_alone() {
+        // The script starts the long-lived daemon, which would inherit a changed TMPDIR
+        // pointing at the download directory the script removes on exit.
+        assert!(!remote_setup_script().contains("TMPDIR"));
+    }
 
     fn write_auth_file(directory: &Path, byte: u8) -> PathBuf {
         let path = directory.join("daemon-auth");
