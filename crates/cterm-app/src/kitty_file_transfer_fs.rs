@@ -2470,7 +2470,7 @@ fn replace_staged_file(
     // UTF-16 component. Both handles stay open for the call, and the source
     // handle was opened with DELETE access.
     let status = unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = 1; // BOOLEAN
         (*info).RootDirectory = windows_handle(parent).cast();
         (*info).FileNameLength = name_bytes as u32;
         ptr::copy_nonoverlapping(
