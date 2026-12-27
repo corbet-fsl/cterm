@@ -356,6 +356,13 @@ impl SessionState {
 
             match result {
                 Ok(Ok(pty)) => {
+                    if state.pty_writer.get().is_none() {
+                        if let Some(writer) = pty.try_clone_writer() {
+                            let _ = state
+                                .pty_writer
+                                .set(PtyWriter::new(writer, state.id.clone()));
+                        }
+                    }
                     state.terminal.write().set_pty(pty);
                     if let Err(e) = state.start_reader() {
                         log::error!("Failed to start SSH reader for {}: {}", state.id, e);
@@ -690,9 +697,11 @@ impl SessionState {
                     }
                 });
             // Now that a PTY exists, spin up the dedicated writer thread (owns its own
-            // dup'd master fd). Idempotent: a no-op if already initialized.
-            if let Some(file) = self.terminal.read().pty_writer() {
-                let _ = self.pty_writer.set(PtyWriter::new(file, self.id.clone()));
+            // dup'd master fd or SSH writer handle). Idempotent: a no-op if already initialized.
+            if self.pty_writer.get().is_none() {
+                if let Some(writer) = self.terminal.read().pty_writer() {
+                    let _ = self.pty_writer.set(PtyWriter::new(writer, self.id.clone()));
+                }
             }
 
             let state = Arc::clone(self);
@@ -897,10 +906,14 @@ impl SessionState {
 
     /// Resize the terminal
     pub fn resize(&self, cols: usize, rows: usize) {
-        self.terminal.write().resize(cols, rows);
+        self.resize_with_pixels(cols, rows, 0, 0);
     }
 
     /// Resize the terminal with total pixel dimensions from the UI.
+    ///
+    /// For SSH sessions whose writer thread handles resizes, only the screen
+    /// resize runs under `self.terminal.write()` and the window-change request
+    /// is queued off-thread so a stalled connection never blocks the lock.
     pub fn resize_with_pixels(
         &self,
         cols: usize,
@@ -908,9 +921,19 @@ impl SessionState {
         pixel_width: u16,
         pixel_height: u16,
     ) {
-        self.terminal
-            .write()
-            .resize_with_pixels(cols, rows, pixel_width, pixel_height);
+        if let Some(writer) = self.pty_writer.get().filter(|w| w.handles_resize()) {
+            let size = self.terminal.write().resize_screen_with_pixels(
+                cols,
+                rows,
+                pixel_width,
+                pixel_height,
+            );
+            writer.resize(size);
+        } else {
+            self.terminal
+                .write()
+                .resize_with_pixels(cols, rows, pixel_width, pixel_height);
+        }
     }
 
     /// Send a signal to the child process
@@ -1643,5 +1666,41 @@ mod tests {
         .await
         .expect("receive session did not close");
         session.shutdown_tty_transfers().await;
+    }
+
+    #[test]
+    fn stalled_ssh_writer_does_not_block_terminal_lock() {
+        let session =
+            SessionState::new_ssh_connecting("stalled-writer".to_string(), PtySize::default(), 0);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+
+        let writer = PtyWriter::from_callbacks(
+            true,
+            session.id.clone(),
+            move |_data| {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(())
+            },
+            |_size| Ok(()),
+        );
+        assert!(session.pty_writer.set(writer).is_ok());
+
+        // Queue a write that blocks inside the writer thread.
+        assert_eq!(session.write_input(b"hello").unwrap(), 5);
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("writer thread did not begin blocked write");
+
+        // While the writer thread is stalled, subsequent writes, resizes, and
+        // terminal-lock probes must return immediately.
+        assert_eq!(session.write_input(b"world").unwrap(), 5);
+        session.resize_with_pixels(100, 30, 800, 480);
+        assert_eq!(session.dimensions(), (100, 30));
+        assert!(session.is_running());
+
+        let _ = release_tx.send(());
     }
 }

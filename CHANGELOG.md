@@ -32,6 +32,10 @@ is omitted for readability.
 - GTK: terminal bell events (`\x07`) no longer deadlock the main thread by
   re-locking the non-reentrant terminal mutex inside `setup_daemon_reader`;
   bell and title callbacks are now deferred until after the lock is released.
+- `ctermd` no longer deadlocks when a native SSH session stalls: SSH writes
+  and window-change resizes run on the session's dedicated writer thread
+  outside the terminal lock, and `cleanup_dead_sessions` releases
+  `lifecycle_gate` while probing session liveness.
 - GTK: `--upgrade-state` now initializes `APP_ARGS` and applies theme CSS
   before reconstructing windows, and `debug-relaunch` drops its `tabs`
   borrow before activating `win.execute-upgrade`.

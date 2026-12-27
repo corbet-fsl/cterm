@@ -554,14 +554,18 @@ impl Terminal {
         self.resize_with_pixels(cols, rows, pixel_width, pixel_height);
     }
 
-    /// Resize the screen and PTY with total pixel dimensions supplied by the UI.
-    pub fn resize_with_pixels(
+    /// Resize the screen and return the normalized size without touching the PTY.
+    ///
+    /// Callers that route blocking PTY resizes (such as SSH window-change) off
+    /// the terminal lock use this method and then forward the returned size to
+    /// their writer thread.
+    pub fn resize_screen_with_pixels(
         &mut self,
         cols: usize,
         rows: usize,
         pixel_width: u16,
         pixel_height: u16,
-    ) {
+    ) -> PtySize {
         let cols = cols.clamp(1, u16::MAX as usize);
         let rows = rows.clamp(1, u16::MAX as usize);
         // Older callers only know about rows and columns. Preserve the current
@@ -592,6 +596,18 @@ impl Terminal {
         self.screen.set_cell_width_hint(size.cell_width());
         self.screen.set_cell_height_hint(size.cell_height());
         self.parser.refresh_graphics_viewport(&mut self.screen);
+        size
+    }
+
+    /// Resize the screen and PTY with total pixel dimensions supplied by the UI.
+    pub fn resize_with_pixels(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) {
+        let size = self.resize_screen_with_pixels(cols, rows, pixel_width, pixel_height);
         if let Some(ref pty) = self.pty {
             let _ = pty.resize_with_size(size);
         }
@@ -618,13 +634,13 @@ impl Terminal {
         self.pty.as_ref().and_then(|p| p.try_clone_reader().ok())
     }
 
-    /// Get a cloned writer for the PTY master (local PTYs only).
+    /// Get a cloned writer handle for the PTY (local PTYs and native SSH).
     ///
-    /// A duplicated local PTY master fd is bidirectional, so this returns a `File`
-    /// suitable for writing input/responses back to the child. The daemon uses this to
-    /// drive a dedicated writer thread, keeping blocking PTY writes off the async
-    /// worker pool. Returns `None` for SSH-backed terminals (no local fd).
-    pub fn pty_writer(&self) -> Option<std::fs::File> {
+    /// A duplicated local PTY master fd is bidirectional; native SSH returns a
+    /// handle over the shared puressh client that also accepts window-change
+    /// resize requests. The daemon uses this to drive a dedicated writer thread,
+    /// keeping blocking PTY/SSH I/O off the async worker pool and terminal lock.
+    pub fn pty_writer(&self) -> Option<crate::pty::PtyWriterHandle> {
         self.pty.as_ref().and_then(|p| p.try_clone_writer())
     }
 

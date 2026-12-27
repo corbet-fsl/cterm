@@ -1124,6 +1124,52 @@ pub type RawPtyHandle = std::os::windows::io::RawHandle;
 // Public PTY: a backend abstraction over a local PTY or a native SSH channel
 // ============================================================================
 
+enum WriterBackend {
+    Local(File),
+    Ssh(crate::ssh::SshPtyWriter),
+}
+
+/// Independent write/control handle for a [`Pty`].
+///
+/// For local PTYs this wraps a duplicated master fd / input pipe (resizes stay
+/// non-blocking `ioctl`/`ResizePseudoConsole` calls on the PTY itself). For
+/// native SSH sessions this wraps an [`crate::ssh::SshPtyWriter`] so blocking
+/// channel writes and window-change requests can run on a dedicated thread.
+pub struct PtyWriterHandle {
+    backend: WriterBackend,
+}
+
+impl PtyWriterHandle {
+    /// Whether callers should route PTY resizes through this writer thread.
+    pub fn handles_resize(&self) -> bool {
+        matches!(self.backend, WriterBackend::Ssh(_))
+    }
+
+    /// Send a PTY resize when handled by this backend (SSH window-change).
+    pub fn resize(&self, size: PtySize) -> io::Result<()> {
+        match &self.backend {
+            WriterBackend::Local(_) => Ok(()),
+            WriterBackend::Ssh(w) => w.resize(size),
+        }
+    }
+}
+
+impl Write for PtyWriterHandle {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match &mut self.backend {
+            WriterBackend::Local(f) => f.write(data),
+            WriterBackend::Ssh(w) => w.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.backend {
+            WriterBackend::Local(f) => f.flush(),
+            WriterBackend::Ssh(w) => w.flush(),
+        }
+    }
+}
+
 /// Backend behind the public [`Pty`].
 ///
 /// `Local` is a real OS pseudo-terminal (with a file descriptor / ConPTY).
@@ -1278,15 +1324,19 @@ impl Pty {
         }
     }
 
-    /// Clone an independent blocking writer over the PTY input, for local PTYs.
+    /// Clone an independent blocking writer over the PTY input.
     ///
     /// Unix duplicates the bidirectional PTY master; Windows duplicates ConPTY's
-    /// dedicated input pipe. SSH backends have no local writer handle, so this
-    /// returns `None` and their writes go through the regular (under-lock) path.
-    pub fn try_clone_writer(&self) -> Option<File> {
+    /// dedicated input pipe; SSH returns a handle over the shared puressh client
+    /// that also carries window-change resize requests.
+    pub fn try_clone_writer(&self) -> Option<PtyWriterHandle> {
         match &self.backend {
-            Backend::Local(p) => p.try_clone_writer().ok(),
-            Backend::Ssh(_) => None,
+            Backend::Local(p) => p.try_clone_writer().ok().map(|f| PtyWriterHandle {
+                backend: WriterBackend::Local(f),
+            }),
+            Backend::Ssh(p) => Some(PtyWriterHandle {
+                backend: WriterBackend::Ssh(p.try_clone_writer()),
+            }),
         }
     }
 

@@ -575,12 +575,10 @@ impl SessionManager {
 
     /// Clean up dead sessions, returns the number of sessions removed
     pub fn cleanup_dead_sessions(&self) -> usize {
-        let _lifecycle = self.lifecycle_gate.lock();
-        // Snapshot (id, Arc) pairs under a SHORT read lock, then drop the lock.
-        // Crucially, we do NOT call `is_running()` (which acquires a session's
-        // terminal lock) while holding the global `sessions` lock — otherwise a
-        // single contended terminal lock would freeze the whole map and block every
-        // concurrent `get_session()`, cascading into a daemon-wide deadlock.
+        // Snapshot (id, Arc) pairs under a SHORT read lock, without holding
+        // `lifecycle_gate` or calling `is_running()`. A single session blocked
+        // on its terminal lock must never stall session creation, destruction,
+        // relaunch, or listing across the daemon.
         let snapshot: Vec<(String, Arc<SessionState>)> = {
             let sessions = self.sessions.read();
             sessions
@@ -589,40 +587,60 @@ impl SessionManager {
                 .collect()
         };
 
-        // Check liveness without holding the map lock.
-        let mut dead_ids = Vec::new();
-        for (id, session) in &snapshot {
-            if session.is_running() {
-                continue;
+        // Check liveness without holding any manager lock.
+        let mut dead_candidates = Vec::new();
+        for (id, session) in snapshot {
+            if !session.is_running() {
+                dead_candidates.push((id, session));
             }
-            // Close admission before checking the actor. The PTY reader may
-            // have parsed its final chunk but not yet submitted the contained
-            // command; the controller's double-check then rejects that race.
-            session.quiesce_tty_transfers();
-            if !session.has_active_tty_transfers() {
-                dead_ids.push(id.clone());
-            }
-            // Active dead sessions stay quiesced until the EOF reader drains
-            // them, then the next cleanup pass can remove them safely.
+        }
+        if dead_candidates.is_empty() {
+            return 0;
         }
 
-        // Take the write lock only to remove the dead ids.
-        let count = dead_ids.len();
-        if count > 0 {
+        // Re-acquire `lifecycle_gate` only to quiesce and remove candidates
+        // that are still registered.
+        let removed_ids = {
+            let _lifecycle = self.lifecycle_gate.lock();
+            let mut dead_ids = Vec::new();
             {
-                let mut sessions = self.sessions.write();
-                let mut named = self.named_sessions.write();
-                for id in &dead_ids {
-                    sessions.remove(id);
-                    // Clean up named session mapping
-                    named.retain(|_, v| v != id);
-                    log::info!("Cleaned up dead session {}", id);
+                let sessions = self.sessions.read();
+                for (id, session) in &dead_candidates {
+                    if !sessions.contains_key(id) {
+                        continue;
+                    }
+                    // Close admission before checking the actor. The PTY reader may
+                    // have parsed its final chunk but not yet submitted the contained
+                    // command; the controller's double-check then rejects that race.
+                    session.quiesce_tty_transfers();
+                    if !session.has_active_tty_transfers() {
+                        dead_ids.push(id.clone());
+                    }
+                    // Active dead sessions stay quiesced until the EOF reader drains
+                    // them, then the next cleanup pass can remove them safely.
                 }
             }
-            // Notify clients after releasing the locks.
-            for id in &dead_ids {
-                self.broadcast_session_destroyed(id);
+
+            let mut removed = Vec::new();
+            if !dead_ids.is_empty() {
+                let mut sessions = self.sessions.write();
+                let mut named = self.named_sessions.write();
+                for id in dead_ids {
+                    if sessions.remove(&id).is_some() {
+                        // Clean up named session mapping
+                        named.retain(|_, v| v != &id);
+                        log::info!("Cleaned up dead session {}", id);
+                        removed.push(id);
+                    }
+                }
             }
+            removed
+        };
+
+        // Notify clients after releasing all locks.
+        let count = removed_ids.len();
+        for id in &removed_ids {
+            self.broadcast_session_destroyed(id);
         }
         count
     }
@@ -729,5 +747,55 @@ mod tests {
         manager.destroy_session(&session.id, None).await.unwrap();
         assert!(!session.has_active_tty_transfers());
         assert!(session.subscribe_tty_transfer_prompts().0.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_dead_sessions_does_not_hold_lifecycle_gate_while_probing() {
+        let manager = Arc::new(SessionManager::new());
+        let session = manager
+            .create_session(
+                80,
+                24,
+                Some("/bin/sh".to_string()),
+                vec!["-c".to_string(), "sleep 5".to_string()],
+                None,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let locked_session = Arc::clone(&session);
+        let lock_holder = std::thread::spawn(move || {
+            locked_session.with_terminal_mut(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("lock holder did not acquire terminal lock");
+
+        let cleanup_manager = Arc::clone(&manager);
+        let cleanup_thread = std::thread::spawn(move || cleanup_manager.cleanup_dead_sessions());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert!(
+            !cleanup_thread.is_finished(),
+            "cleanup_dead_sessions should be blocked on the session terminal lock"
+        );
+        assert!(
+            manager.lifecycle_gate.try_lock().is_some(),
+            "cleanup_dead_sessions must not hold lifecycle_gate while probing is_running()"
+        );
+
+        let _ = release_tx.send(());
+        let cleaned = cleanup_thread.join().unwrap();
+        lock_holder.join().unwrap();
+        assert_eq!(cleaned, 0);
+
+        manager.destroy_session(&session.id, None).await.unwrap();
     }
 }

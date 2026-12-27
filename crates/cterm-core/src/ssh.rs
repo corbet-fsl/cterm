@@ -13,9 +13,7 @@
 //! supply prompt callbacks (see [`SshConfig`]) so the surrounding UI can ask
 //! the user about an unknown host key, a password, or a key passphrase.
 
-#[cfg(unix)]
-use std::io::Write;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -152,6 +150,43 @@ pub struct SshPty {
     forwards_stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Cloneable write/control handle for an [`SshPty`] channel.
+///
+/// Routes blocking `channel_send_data` and `send_window_change` requests
+/// through the shared puressh client without touching `SshPty`'s stream lock or
+/// holding the daemon's terminal lock.
+pub struct SshPtyWriter {
+    client: SharedClient,
+    channel_id: u32,
+    #[allow(dead_code)]
+    forwards_stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SshPtyWriter {
+    pub fn resize(&self, size: PtySize) -> io::Result<()> {
+        let new_size = size.normalized();
+        self.client
+            .send_window_change(
+                self.channel_id,
+                new_size.cols as u32,
+                new_size.rows as u32,
+                new_size.pixel_width as u32,
+                new_size.pixel_height as u32,
+            )
+            .map_err(|e| io::Error::other(format!("window-change: {e}")))
+    }
+}
+
+impl Write for SshPtyWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.client.channel_send_data(self.channel_id, data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl SshPty {
     /// Open the connection, authenticate, and start a remote shell.
     pub fn connect(config: SshConfig, size: PtySize) -> Result<Self, PtyError> {
@@ -258,6 +293,15 @@ impl SshPty {
             }
         }
         Ok(())
+    }
+
+    /// Clone a write/control handle suitable for a dedicated writer thread.
+    pub fn try_clone_writer(&self) -> SshPtyWriter {
+        SshPtyWriter {
+            client: self.client.clone(),
+            channel_id: self.channel_id,
+            forwards_stop: Arc::clone(&self.forwards_stop),
+        }
     }
 
     /// Hand the channel stream to a reader (the daemon's per-session thread).
