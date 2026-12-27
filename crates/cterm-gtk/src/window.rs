@@ -3047,6 +3047,7 @@ impl CtermWindow {
         let notebook = self.notebook.clone();
         let tabs = Rc::clone(&self.tabs);
         let window = self.window.clone();
+        let quick_open = self.quick_open.clone();
 
         focus_controller.connect_key_pressed(move |_controller, keyval, keycode, state| {
             // Skip modifier keys and menu activation keys
@@ -3069,9 +3070,11 @@ impl CtermWindow {
                 return glib::Propagation::Proceed;
             }
 
-            // Keys typed into a text field or the search bar stay there.
-            if gtk4::prelude::RootExt::focus(&window)
-                .is_some_and(|widget| widget.is::<gtk4::Text>() || is_in_search_bar(&widget))
+            // Keep keys inside Quick Open, open menus, text fields, search bars,
+            // and focusable buttons instead of yanking focus back to the terminal.
+            if quick_open.is_visible()
+                || gtk4::prelude::RootExt::focus(&window)
+                    .is_some_and(|widget| widget_keeps_keyboard_focus(&widget))
             {
                 return glib::Propagation::Proceed;
             }
@@ -5716,6 +5719,19 @@ fn focus_current_terminal(notebook: &Notebook, tabs: &Rc<RefCell<Vec<TabEntry>>>
         // therefore needs a mutable borrow of the same registry.
         terminal.widget().grab_focus();
     }
+}
+
+/// Whether a focused widget inside the window owns keyboard input and
+/// should not have focus yanked back to the active terminal.
+fn widget_keeps_keyboard_focus(widget: &gtk4::Widget) -> bool {
+    widget.is::<gtk4::Editable>()
+        || widget.is::<gtk4::Text>()
+        || widget.is::<gtk4::Button>()
+        || widget.is::<gtk4::Popover>()
+        || widget.is::<gtk4::PopoverMenuBar>()
+        || widget.ancestor(gtk4::Popover::static_type()).is_some()
+        || widget.ancestor(gtk4::PopoverMenuBar::static_type()).is_some()
+        || is_in_search_bar(widget)
 }
 
 /// Hand clipboard and selection shortcuts to a focused text field instead of

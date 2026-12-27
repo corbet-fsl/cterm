@@ -25,8 +25,9 @@ is omitted for readability.
   regular expressions matching nothing (`x*`) no longer count empty
   matches, highlights stay on their text when a full scrollback drops old
   lines, and large result sets no longer slow down drawing.
-- GTK: typing in Quick Open (or another text field inside the window) is no
-  longer redirected to the terminal.
+- GTK: typing in Quick Open (or another text field inside the window) and
+  navigating open menus, focusable buttons, or visible Quick Open results
+  are no longer redirected to the terminal.
 
 ### Added
 - Same-TTY transfer pre-authorization (decided policy, condition 1):
