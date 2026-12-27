@@ -230,8 +230,8 @@ impl NotificationBar {
             }
 
             let text_origin = Vector2 {
-                X: self.dpi.scale_f32(BUTTON_MARGIN),
-                Y: y_offset,
+                x: self.dpi.scale_f32(BUTTON_MARGIN),
+                y: y_offset,
             };
             unsafe { base.DrawTextLayout(text_origin, &layout, &text_brush, Default::default()) };
         }
@@ -274,12 +274,12 @@ impl NotificationBar {
         unsafe {
             base.DrawLine(
                 Vector2 {
-                    X: 0.0,
-                    Y: y_offset + height,
+                    x: 0.0,
+                    y: y_offset + height,
                 },
                 Vector2 {
-                    X: width,
-                    Y: y_offset + height,
+                    x: width,
+                    y: y_offset + height,
                 },
                 &border_brush,
                 1.0,
@@ -336,8 +336,8 @@ impl NotificationBar {
         }
 
         let text_origin = Vector2 {
-            X: rect.left,
-            Y: rect.top,
+            x: rect.left,
+            y: rect.top,
         };
         unsafe { base.DrawTextLayout(text_origin, &layout, &text_brush, Default::default()) };
 

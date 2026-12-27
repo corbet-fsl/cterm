@@ -771,8 +771,8 @@ impl TerminalRenderer {
             }
 
             let origin = Vector2 {
-                X: text_x,
-                Y: text_y,
+                x: text_x,
+                y: text_y,
             };
             unsafe {
                 base.DrawTextLayout(
@@ -804,10 +804,10 @@ impl TerminalRenderer {
             let strike_y = y + cell_height / 2.0;
             unsafe {
                 base.DrawLine(
-                    Vector2 { X: x, Y: strike_y },
+                    Vector2 { x, y: strike_y },
                     Vector2 {
-                        X: x + cell_width,
-                        Y: strike_y,
+                        x: x + cell_width,
+                        y: strike_y,
                     },
                     fg_brush.as_ref().unwrap(),
                     1.0,
@@ -819,10 +819,10 @@ impl TerminalRenderer {
         if pass == GridPass::Foreground && visible && attrs.contains(CellAttrs::OVERLINE) {
             unsafe {
                 base.DrawLine(
-                    Vector2 { X: x, Y: y + 1.0 },
+                    Vector2 { x, y: y + 1.0 },
                     Vector2 {
-                        X: x + cell_width,
-                        Y: y + 1.0,
+                        x: x + cell_width,
+                        y: y + 1.0,
                     },
                     fg_brush.as_ref().unwrap(),
                     1.0,
@@ -898,10 +898,10 @@ impl TerminalRenderer {
         let draw_segment = |from_x: f32, from_y: f32, to_x: f32, to_y: f32| unsafe {
             target.DrawLine(
                 Vector2 {
-                    X: from_x,
-                    Y: from_y,
+                    x: from_x,
+                    y: from_y,
                 },
-                Vector2 { X: to_x, Y: to_y },
+                Vector2 { x: to_x, y: to_y },
                 brush,
                 1.0,
                 None,
@@ -1084,8 +1084,8 @@ impl TerminalRenderer {
                 }
 
                 let origin = Vector2 {
-                    X: text_x,
-                    Y: text_y,
+                    x: text_x,
+                    y: text_y,
                 };
                 unsafe {
                     base.DrawTextLayout(origin, &layout, &text_brush, Default::default());

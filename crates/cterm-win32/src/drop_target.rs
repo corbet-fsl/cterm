@@ -8,16 +8,17 @@
 // Copyright 2021-2023 Tauri Programme within The Commons Conservancy
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::thread::{self, ThreadId};
 
 use cterm_app::kitty_dnd::MAX_LOCAL_DROP_BYTES;
+use parking_lot::Mutex;
 use url::Url;
 use windows::core::{implement, Ref};
-use windows::Win32::Foundation::{HWND, POINT, POINTL};
+use windows::Win32::Foundation::{HWND, POINT, POINTL, RPC_E_WRONG_THREAD};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
@@ -80,26 +81,46 @@ impl Drop for StgMediumGuard {
     }
 }
 
-#[implement(IDropTarget)]
+#[derive(Default)]
+struct DropTargetState {
+    paths: Vec<PathBuf>,
+    source_id: Option<u64>,
+    copy_allowed: bool,
+}
+
+#[implement(IDropTarget, Agile = false)]
 struct CtermDropTarget {
-    hwnd: HWND,
-    paths: RefCell<Vec<PathBuf>>,
-    source_id: Cell<Option<u64>>,
-    copy_allowed: Cell<bool>,
+    hwnd: isize,
+    owner_thread: ThreadId,
+    state: Mutex<DropTargetState>,
 }
 
 impl CtermDropTarget {
     fn new(hwnd: HWND) -> Self {
         Self {
-            hwnd,
-            paths: RefCell::new(Vec::new()),
-            source_id: Cell::new(None),
-            copy_allowed: Cell::new(false),
+            hwnd: hwnd.0 as isize,
+            owner_thread: thread::current().id(),
+            state: Mutex::new(DropTargetState::default()),
+        }
+    }
+
+    fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as *mut core::ffi::c_void)
+    }
+
+    fn check_thread(&self) -> windows::core::Result<()> {
+        if thread::current().id() == self.owner_thread {
+            Ok(())
+        } else {
+            Err(RPC_E_WRONG_THREAD.into())
         }
     }
 
     fn with_window_state<R>(&self, callback: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
-        let state = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *mut WindowState;
+        if thread::current().id() != self.owner_thread {
+            return None;
+        }
+        let state = unsafe { GetWindowLongPtrW(self.hwnd(), GWLP_USERDATA) } as *mut WindowState;
         if state.is_null() {
             None
         } else {
@@ -112,20 +133,31 @@ impl CtermDropTarget {
             x: point.x,
             y: point.y,
         };
-        unsafe { ScreenToClient(self.hwnd, &mut point) }
+        unsafe { ScreenToClient(self.hwnd(), &mut point) }
             .as_bool()
             .then_some(point)
     }
 
     fn leave(&self) {
-        if let Some(source_id) = self.source_id.take() {
+        let previous = {
+            let mut state = self.state.lock();
+            state.paths.clear();
+            state.source_id.take()
+        };
+        if let Some(source_id) = previous {
             let _ = self.with_window_state(|state| state.native_dnd_left(source_id));
         }
-        self.paths.borrow_mut().clear();
     }
 
     fn update_hover(&self, point: &POINTL) -> bool {
-        if !self.copy_allowed.get() || self.paths.borrow().is_empty() {
+        let (should_hover, previous) = {
+            let state = self.state.lock();
+            (
+                state.copy_allowed && !state.paths.is_empty(),
+                state.source_id,
+            )
+        };
+        if !should_hover {
             self.leave();
             return false;
         }
@@ -133,14 +165,13 @@ impl CtermDropTarget {
             self.leave();
             return false;
         };
-        let previous = self.source_id.get();
         let Some((source_id, accepted)) =
             self.with_window_state(|state| state.native_dnd_moved(point.x, point.y, previous))
         else {
-            self.source_id.set(None);
+            self.state.lock().source_id = None;
             return false;
         };
-        self.source_id.set(source_id);
+        self.state.lock().source_id = source_id;
         accepted
     }
 
@@ -217,10 +248,15 @@ impl IDropTarget_Impl for CtermDropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        self.check_thread()?;
         self.leave();
-        self.copy_allowed
-            .set(CtermDropTarget::source_allows_copy(effect));
-        self.paths.replace(CtermDropTarget::parse_paths(data));
+        let copy_allowed = CtermDropTarget::source_allows_copy(effect);
+        let paths = CtermDropTarget::parse_paths(data);
+        {
+            let mut state = self.state.lock();
+            state.copy_allowed = copy_allowed;
+            state.paths = paths;
+        }
         CtermDropTarget::set_effect(effect, self.update_hover(point));
         Ok(())
     }
@@ -231,11 +267,13 @@ impl IDropTarget_Impl for CtermDropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        self.check_thread()?;
         CtermDropTarget::set_effect(effect, self.update_hover(point));
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        self.check_thread()?;
         self.leave();
         Ok(())
     }
@@ -247,10 +285,17 @@ impl IDropTarget_Impl for CtermDropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        self.paths.replace(CtermDropTarget::parse_paths(data));
+        self.check_thread()?;
+        let paths = CtermDropTarget::parse_paths(data);
+        self.state.lock().paths = paths;
         let accepted = self.update_hover(point);
-        let source_id = self.source_id.get();
-        let payload = accepted.then(|| uri_list(&self.paths.borrow())).flatten();
+        let (source_id, payload) = {
+            let state = self.state.lock();
+            (
+                state.source_id,
+                accepted.then(|| uri_list(&state.paths)).flatten(),
+            )
+        };
         let dropped = match (source_id, self.client_point(point), payload) {
             (Some(source_id), Some(point), Some(payload)) => self
                 .with_window_state(|state| {
@@ -262,8 +307,9 @@ impl IDropTarget_Impl for CtermDropTarget_Impl {
         if !dropped {
             self.leave();
         } else {
-            self.source_id.set(None);
-            self.paths.borrow_mut().clear();
+            let mut state = self.state.lock();
+            state.source_id = None;
+            state.paths.clear();
         }
         CtermDropTarget::set_effect(effect, dropped);
         Ok(())

@@ -299,10 +299,10 @@ impl TabBar {
         let border_brush = unsafe { base.CreateSolidColorBrush(&border_color, None)? };
         unsafe {
             base.DrawLine(
-                Vector2 { X: 0.0, Y: height },
+                Vector2 { x: 0.0, y: height },
                 Vector2 {
-                    X: width,
-                    Y: height,
+                    x: width,
+                    y: height,
                 },
                 &border_brush,
                 1.0,
@@ -405,8 +405,8 @@ impl TabBar {
 
         // Draw text
         let text_origin = Vector2 {
-            X: rect.bounds.left + 8.0,
-            Y: rect.bounds.top,
+            x: rect.bounds.left + 8.0,
+            y: rect.bounds.top,
         };
         unsafe { base.DrawTextLayout(text_origin, &layout, &text_brush, Default::default()) };
 
@@ -425,12 +425,12 @@ impl TabBar {
         unsafe {
             base.DrawLine(
                 Vector2 {
-                    X: rect.close_button.left + padding,
-                    Y: rect.close_button.top + padding,
+                    x: rect.close_button.left + padding,
+                    y: rect.close_button.top + padding,
                 },
                 Vector2 {
-                    X: rect.close_button.right - padding,
-                    Y: rect.close_button.bottom - padding,
+                    x: rect.close_button.right - padding,
+                    y: rect.close_button.bottom - padding,
                 },
                 &close_brush,
                 1.5,
@@ -438,12 +438,12 @@ impl TabBar {
             );
             base.DrawLine(
                 Vector2 {
-                    X: rect.close_button.right - padding,
-                    Y: rect.close_button.top + padding,
+                    x: rect.close_button.right - padding,
+                    y: rect.close_button.top + padding,
                 },
                 Vector2 {
-                    X: rect.close_button.left + padding,
-                    Y: rect.close_button.bottom - padding,
+                    x: rect.close_button.left + padding,
+                    y: rect.close_button.bottom - padding,
                 },
                 &close_brush,
                 1.5,
@@ -471,12 +471,12 @@ impl TabBar {
             // Horizontal line
             base.DrawLine(
                 Vector2 {
-                    X: cx - size,
-                    Y: cy,
+                    x: cx - size,
+                    y: cy,
                 },
                 Vector2 {
-                    X: cx + size,
-                    Y: cy,
+                    x: cx + size,
+                    y: cy,
                 },
                 &brush,
                 2.0,
@@ -485,12 +485,12 @@ impl TabBar {
             // Vertical line
             base.DrawLine(
                 Vector2 {
-                    X: cx,
-                    Y: cy - size,
+                    x: cx,
+                    y: cy - size,
                 },
                 Vector2 {
-                    X: cx,
-                    Y: cy + size,
+                    x: cx,
+                    y: cy + size,
                 },
                 &brush,
                 2.0,
