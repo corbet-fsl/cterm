@@ -3,10 +3,65 @@
 use gtk4::prelude::GtkWindowExt;
 use gtk4::{gdk, Application, CssProvider};
 
-use cterm_app::config::{load_config, Config};
+use std::path::{Path, PathBuf};
+
+use cterm_app::config::{
+    config_path, load_config_from_path, resolve_theme_in_dir, themes_dir, Config,
+};
 use cterm_ui::theme::Theme;
 
+use crate::notification_bar::ConfigNotice;
 use crate::window::CtermWindow;
+
+/// Load configuration and resolve the active theme, collecting any parse or I/O
+/// errors for display in the window.
+pub(crate) fn load_config_and_theme_with_notices() -> (Config, Theme, Vec<ConfigNotice>) {
+    load_config_and_theme_with_notices_in(config_path().as_deref(), themes_dir().as_deref())
+}
+
+fn load_config_and_theme_with_notices_in(
+    cfg_path: Option<&Path>,
+    theme_dir: Option<&Path>,
+) -> (Config, Theme, Vec<ConfigNotice>) {
+    let mut notices = Vec::new();
+    let config = match cfg_path {
+        Some(path) => match load_config_from_path(path) {
+            Ok(config) => config,
+            Err(e) => {
+                log::warn!(
+                    "Failed to load config {}, using defaults: {}",
+                    path.display(),
+                    e
+                );
+                notices.push(ConfigNotice {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                });
+                Config::default()
+            }
+        },
+        None => {
+            let msg = "Config directory not found".to_string();
+            log::warn!("Failed to load config, using defaults: {}", msg);
+            notices.push(ConfigNotice {
+                path: PathBuf::from("config.toml"),
+                message: msg,
+            });
+            Config::default()
+        }
+    };
+
+    let (theme, theme_errors) = resolve_theme_in_dir(&config, theme_dir);
+    for err in theme_errors {
+        log::warn!("Failed to load custom theme: {}", err);
+        notices.push(ConfigNotice {
+            path: err.path,
+            message: err.message,
+        });
+    }
+
+    (config, theme, notices)
+}
 
 /// Build the main UI
 pub fn build_ui(app: &Application) {
@@ -17,14 +72,8 @@ pub fn build_ui(app: &Application) {
         log::info!("Configuration was updated from git remote");
     }
 
-    // Load configuration
-    let config = load_config().unwrap_or_else(|e| {
-        log::warn!("Failed to load config, using defaults: {}", e);
-        Config::default()
-    });
-
-    // Load theme
-    let theme = get_theme(&config);
+    // Load configuration and theme, collecting any parse errors for the notice bar
+    let (config, theme, notices) = load_config_and_theme_with_notices();
 
     // Apply CSS styling
     apply_css(&theme);
@@ -66,6 +115,7 @@ pub fn build_ui(app: &Application) {
             window.add_reconnected_tab(recon, None);
         }
         log::info!("Reconnected to daemon sessions, skipping normal startup");
+        window.show_config_notices(&notices);
         if args.maximized {
             window.window.maximize();
         }
@@ -85,6 +135,7 @@ pub fn build_ui(app: &Application) {
             args.initial_title(&config),
             args.title.is_some(),
         );
+        window.show_config_notices(&notices);
         if args.maximized {
             window.window.maximize();
         }
@@ -94,11 +145,6 @@ pub fn build_ui(app: &Application) {
         window.present();
         window.start_wayland_pane_ci_driver();
     }
-}
-
-/// Get the theme based on configuration
-fn get_theme(config: &Config) -> Theme {
-    cterm_app::resolve_theme(config)
 }
 
 /// Format an Rgb color as a CSS rgb() value
@@ -115,6 +161,10 @@ fn build_css(theme: &Theme) -> String {
     let tab_active_text = rgb_css(&ui.tab_active_text);
     let tab_inactive_text = rgb_css(&ui.tab_inactive_text);
     let border = rgb_css(&ui.border);
+    let (notice_bg, notice_fg, notice_border) = match theme.appearance() {
+        cterm_core::ThemeAppearance::Dark => ("#5c3a00", "#fff3cd", "#d97706"),
+        cterm_core::ThemeAppearance::Light => ("#fff3cd", "#664d03", "#d97706"),
+    };
 
     format!(
         r#"
@@ -256,6 +306,23 @@ fn build_css(theme: &Theme) -> String {
             border-radius: 4px;
         }}
 
+        /* Config / theme error notice bar */
+        .config-notice-bar {{
+            background-color: {notice_bg};
+            border-bottom: 1px solid {notice_border};
+            padding: 6px 8px;
+        }}
+
+        .config-notice-bar label {{
+            color: {notice_fg};
+        }}
+
+        .config-notice-bar button {{
+            min-height: 0;
+            padding: 2px 12px;
+            border-radius: 4px;
+        }}
+
         /* Search bar floating over a terminal pane */
         .search-bar {{
             background-color: {tab_bar_bg};
@@ -328,5 +395,51 @@ mod tests {
             assert!(css.contains(&format!("color: {fg};")));
             assert!(css.contains(&format!("background-color: {border};")));
         }
+    }
+
+    #[test]
+    fn build_css_styles_config_notice_bar_for_dark_and_light_themes() {
+        let dark_css = build_css(&Theme::dark());
+        assert!(dark_css.contains(".config-notice-bar"));
+        assert!(dark_css.contains("background-color: #5c3a00;"));
+        assert!(dark_css.contains("color: #fff3cd;"));
+
+        let light_css = build_css(&Theme::light());
+        assert!(light_css.contains(".config-notice-bar"));
+        assert!(light_css.contains("background-color: #fff3cd;"));
+        assert!(light_css.contains("color: #664d03;"));
+    }
+
+    #[test]
+    fn load_config_and_theme_with_notices_collects_both_errors() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("cterm-gtk-notice-test-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let cfg_path = dir.0.join("config.toml");
+        let themes_dir = dir.0.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        let bad_theme = themes_dir.join("bad.toml");
+
+        std::fs::write(&cfg_path, "[general\nscrollback_lines = nope").unwrap();
+        std::fs::write(&bad_theme, "[colors]\nbackground = \"not-a-color\"\n").unwrap();
+
+        let (config, theme, notices) =
+            load_config_and_theme_with_notices_in(Some(&cfg_path), Some(&themes_dir));
+        assert_eq!(
+            config.general.scrollback_lines,
+            Config::default().general.scrollback_lines
+        );
+        assert_eq!(theme.name, Theme::dark().name);
+        assert_eq!(notices.len(), 2, "expected 2 notices, got {notices:?}");
+        assert_eq!(notices[0].path, cfg_path);
+        assert_eq!(notices[1].path, bad_theme);
+        assert!(notices[1].message.contains("invalid hex color"));
     }
 }

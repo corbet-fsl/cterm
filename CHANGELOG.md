@@ -14,6 +14,8 @@ is omitted for readability.
 - Custom theme files in `themes/*.toml` are now loaded by `resolve_theme`
   (supporting both hex/named-color and `{ r, g, b }` / `[[colors.ansi]]`
   formats), with parse errors collected for reporting.
+- GTK: `config.toml` and custom theme parse errors are now shown in a
+  dismissable notice banner in the window naming each file and error.
 - OSC 52 clipboard writes now bypass VTE's 8 KB OSC buffer via a bounded
   pre-VTE interceptor (4 MiB cap), accept unpadded base64, and treat empty
   payloads as clipboard clears.

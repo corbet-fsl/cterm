@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-use cterm_app::config::load_config;
 use cterm_app::upgrade::{PaneUpgradeState, TabUpgradeState, UpgradeState};
 use cterm_ui::PaneLayout;
 use gtk4::glib;
@@ -96,8 +95,7 @@ fn reconstruct_windows(app: &gtk4::Application, state: UpgradeState) {
         state.windows.len()
     );
 
-    let config = load_config().unwrap_or_default();
-    let theme = cterm_app::resolve_theme(&config);
+    let (config, theme, notices) = crate::app::load_config_and_theme_with_notices();
     crate::app::apply_css(&theme);
 
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -254,6 +252,7 @@ fn reconstruct_windows(app: &gtk4::Application, state: UpgradeState) {
             window.window.fullscreen();
         }
 
+        window.show_config_notices(&notices);
         window.present();
         any_restored = true;
         log::info!("Window {} restored successfully", window_idx);

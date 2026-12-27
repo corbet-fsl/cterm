@@ -27,7 +27,7 @@ use cterm_ui::{
 use crate::dialogs;
 use crate::docker_dialog::{self, DockerSelection};
 use crate::menu;
-use crate::notification_bar::NotificationBar;
+use crate::notification_bar::{ConfigNotice, ConfigNoticeBar, NotificationBar};
 use crate::pane::PaneSet;
 use crate::quick_open::QuickOpenOverlay;
 use crate::search_bar::is_in_search_bar;
@@ -252,6 +252,7 @@ pub struct CtermWindow {
     next_tab_id: Rc<RefCell<u64>>,
     menu_bar: PopoverMenuBar,
     has_bell: Rc<RefCell<bool>>,
+    config_notice_bar: ConfigNoticeBar,
     notification_bar: NotificationBar,
     file_manager: Rc<RefCell<PendingFileManager>>,
     quick_open: QuickOpenOverlay,
@@ -957,6 +958,10 @@ impl CtermWindow {
         tab_bar.set_new_tab_visible(!crate::get_args().managed);
         main_box.append(tab_bar.widget());
 
+        // Create config/theme error notice bar (initially hidden)
+        let config_notice_bar = ConfigNoticeBar::new();
+        main_box.append(config_notice_bar.widget());
+
         // Create notification bar for file transfers (initially hidden)
         let notification_bar = NotificationBar::new();
         main_box.append(notification_bar.widget());
@@ -994,6 +999,7 @@ impl CtermWindow {
             next_tab_id: Rc::new(RefCell::new(0)),
             menu_bar,
             has_bell,
+            config_notice_bar,
             notification_bar,
             file_manager,
             quick_open,
@@ -1002,6 +1008,9 @@ impl CtermWindow {
 
         // Set up window actions
         cterm_window.setup_actions();
+
+        // Restore focus to the terminal when a config notice is dismissed
+        cterm_window.setup_config_notice_bar();
 
         // Set up Quick Open callback
         cterm_window.setup_quick_open();
@@ -1083,6 +1092,9 @@ impl CtermWindow {
         tab_bar.set_new_tab_visible(!crate::get_args().managed);
         main_box.append(tab_bar.widget());
 
+        let config_notice_bar = ConfigNoticeBar::new();
+        main_box.append(config_notice_bar.widget());
+
         let notification_bar = NotificationBar::new();
         main_box.append(notification_bar.widget());
 
@@ -1114,6 +1126,7 @@ impl CtermWindow {
             next_tab_id: Rc::new(RefCell::new(0)),
             menu_bar,
             has_bell,
+            config_notice_bar,
             notification_bar,
             file_manager,
             quick_open,
@@ -1121,6 +1134,7 @@ impl CtermWindow {
         };
 
         cterm_window.setup_actions();
+        cterm_window.setup_config_notice_bar();
         cterm_window.setup_quick_open();
         cterm_window.setup_key_handler();
         cterm_window.setup_focus_handler();
@@ -3154,6 +3168,20 @@ impl CtermWindow {
         });
 
         self.window.add_controller(focus_controller);
+    }
+
+    /// Show configuration or theme parse errors in the dismissable window banner.
+    pub fn show_config_notices(&self, notices: &[ConfigNotice]) {
+        self.config_notice_bar.show_notices(notices);
+    }
+
+    /// Restore terminal focus when the user dismisses the config notice banner.
+    fn setup_config_notice_bar(&self) {
+        let notebook = self.notebook.clone();
+        let tabs = Rc::clone(&self.tabs);
+        self.config_notice_bar.set_on_dismiss(move || {
+            focus_current_terminal(&notebook, &tabs);
+        });
     }
 
     /// Set up notification bar callbacks for file transfers
