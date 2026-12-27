@@ -9,10 +9,10 @@ use cterm_core::term::TerminalEvent;
 use cterm_core::Pty;
 use cterm_core::{FileTransferAction, FileTransferCommand, PtyConfig, PtySize, Terminal};
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 #[cfg(all(test, unix))]
 use super::transfer_policy::DaemonTransferContext;
@@ -35,11 +35,65 @@ fn spawn_reap_pid(pid: i32) {
     });
 }
 
-/// Output chunk with timestamp
+const OUTPUT_HISTORY_MAX_CHUNKS: usize = 1024;
+const OUTPUT_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Output chunk with monotonic sequence number and timestamp
 #[derive(Clone, Debug)]
 pub struct OutputData {
+    pub seq: u64,
     pub data: Vec<u8>,
     pub timestamp_ms: u64,
+}
+
+#[derive(Default)]
+struct OutputHistory {
+    chunks: VecDeque<OutputData>,
+    last_seq: u64,
+    total_bytes: usize,
+}
+
+impl OutputHistory {
+    fn push(&mut self, data: Vec<u8>, timestamp_ms: u64) -> OutputData {
+        self.last_seq = self.last_seq.saturating_add(1);
+        let chunk = OutputData {
+            seq: self.last_seq,
+            data,
+            timestamp_ms,
+        };
+        self.total_bytes = self.total_bytes.saturating_add(chunk.data.len());
+        self.chunks.push_back(chunk.clone());
+        while self.chunks.len() > OUTPUT_HISTORY_MAX_CHUNKS
+            || (self.chunks.len() > 1 && self.total_bytes > OUTPUT_HISTORY_MAX_BYTES)
+        {
+            if let Some(evicted) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
+            }
+        }
+        chunk
+    }
+
+    fn replay_after(&self, after_seq: u64) -> std::result::Result<Vec<OutputData>, u64> {
+        if after_seq == self.last_seq {
+            return Ok(Vec::new());
+        }
+        if after_seq > self.last_seq {
+            return Err(after_seq - self.last_seq);
+        }
+        let needed_first = after_seq.saturating_add(1);
+        let Some(first) = self.chunks.front() else {
+            return Err(self.last_seq - after_seq);
+        };
+        if first.seq > needed_first {
+            return Err(first.seq - needed_first);
+        }
+        Ok(self
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.seq > after_seq)
+            .cloned()
+            .collect())
+    }
 }
 
 /// Reply to an interactive SSH prompt (host key / password / passphrase).
@@ -143,8 +197,18 @@ pub struct SessionState {
     /// Broadcast sender for output data
     output_tx: broadcast::Sender<OutputData>,
 
-    /// Broadcast sender for terminal events
+    /// Bounded recent output history keyed by monotonic sequence number.
+    /// Always locked after `terminal` when both locks are held.
+    output_history: parking_lot::Mutex<OutputHistory>,
+
+    /// Broadcast sender for terminal events (isolated from ContentChanged)
     event_tx: broadcast::Sender<TerminalEvent>,
+
+    /// Broadcast sender for screen-update signals (ContentChanged, TitleChanged)
+    screen_event_tx: broadcast::Sender<TerminalEvent>,
+
+    /// Sticky process exit status so high-rate events can never drop it
+    exit_tx: watch::Sender<Option<u32>>,
 
     /// Number of currently attached clients
     attached_clients: AtomicU32,
@@ -273,12 +337,17 @@ impl SessionState {
         // Create broadcast channels
         let (output_tx, _) = broadcast::channel(1024);
         let (event_tx, _) = broadcast::channel(256);
+        let (screen_event_tx, _) = broadcast::channel(256);
+        let (exit_tx, _) = watch::channel(None);
 
         let state = Arc::new(Self {
             terminal: RwLock::new(terminal),
             id,
             output_tx,
+            output_history: parking_lot::Mutex::new(OutputHistory::default()),
             event_tx,
+            screen_event_tx,
+            exit_tx,
             attached_clients: AtomicU32::new(0),
             custom_title: RwLock::new(String::new()),
             tab_color: RwLock::new(String::new()),
@@ -320,13 +389,18 @@ impl SessionState {
 
         let (output_tx, _) = broadcast::channel(1024);
         let (event_tx, _) = broadcast::channel(256);
+        let (screen_event_tx, _) = broadcast::channel(256);
+        let (exit_tx, _) = watch::channel(None);
         let (prompt_tx, _) = broadcast::channel(16);
 
         Arc::new(Self {
             terminal: RwLock::new(terminal),
             id,
             output_tx,
+            output_history: parking_lot::Mutex::new(OutputHistory::default()),
             event_tx,
+            screen_event_tx,
+            exit_tx,
             attached_clients: AtomicU32::new(0),
             custom_title: RwLock::new(String::new()),
             tab_color: RwLock::new(String::new()),
@@ -684,12 +758,17 @@ impl SessionState {
 
         let (output_tx, _) = broadcast::channel(1024);
         let (event_tx, _) = broadcast::channel(256);
+        let (screen_event_tx, _) = broadcast::channel(256);
+        let (exit_tx, _) = watch::channel(None);
 
         let state = Arc::new(Self {
             terminal: RwLock::new(terminal),
             id,
             output_tx,
+            output_history: parking_lot::Mutex::new(OutputHistory::default()),
             event_tx,
+            screen_event_tx,
+            exit_tx,
             attached_clients: AtomicU32::new(0),
             custom_title: RwLock::new(custom_title),
             tab_color: RwLock::new(tab_color),
@@ -1048,13 +1127,34 @@ impl SessionState {
     /// This guarantees the terminal lock is never held across a (potentially blocking)
     /// PTY write — the root cause of the daemon deadlock this avoids.
     pub async fn process_output(&self, data: &[u8]) -> Vec<TerminalEvent> {
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.process_output_with_timestamp(data.to_vec(), timestamp_ms)
+            .await
+    }
+
+    /// Process PTY output data and atomically record + broadcast the raw chunk
+    /// while holding the terminal lock so `snapshot_screen` and
+    /// `subscribe_output_after` share a consistent sequence boundary.
+    pub async fn process_output_with_timestamp(
+        &self,
+        data: Vec<u8>,
+        timestamp_ms: u64,
+    ) -> Vec<TerminalEvent> {
         let (events, responses, commands) = {
             let mut term = self.terminal.write();
-            let (events, responses, commands) = term.process_collecting_with_file_transfers(data);
+            let (events, responses, commands) = term.process_collecting_with_file_transfers(&data);
             self.sync_update_active.store(
                 term.synchronized_update_deadline().is_some(),
                 Ordering::Relaxed,
             );
+            {
+                let mut history = self.output_history.lock();
+                let chunk = history.push(data, timestamp_ms);
+                let _ = self.output_tx.send(chunk);
+            }
             (events, responses, commands)
         }; // terminal lock released here
 
@@ -1148,24 +1248,81 @@ impl SessionState {
         }
     }
 
-    /// Broadcast output data to subscribers
-    pub fn broadcast_output(&self, data: OutputData) {
-        let _ = self.output_tx.send(data);
+    fn record_process_exited(&self, exit_code: u32) {
+        self.exited.store(true, Ordering::Release);
+        self.exit_tx.send_if_modified(|current| {
+            if current.is_some() {
+                false
+            } else {
+                *current = Some(exit_code);
+                true
+            }
+        });
     }
 
-    /// Broadcast a terminal event to subscribers
+    /// Capture a screen snapshot stamped with the output sequence already
+    /// applied to the screen (locks `terminal` then `output_history`).
+    pub fn snapshot_screen(&self, include_scrollback: bool) -> crate::proto::GetScreenResponse {
+        let term = self.terminal.read();
+        let seq = self.output_history.lock().last_seq;
+        let mut screen = crate::convert::screen_to_proto(term.screen(), include_scrollback);
+        screen.output_sequence = seq;
+        screen
+    }
+
+    /// Broadcast a terminal event to subscribers, isolating high-rate
+    /// `ContentChanged` notifications and sticky `ProcessExited` status from
+    /// the general event broadcast channel.
     pub fn broadcast_event(&self, event: TerminalEvent) {
-        let _ = self.event_tx.send(event);
+        match event {
+            TerminalEvent::ProcessExited(code) => self.record_process_exited(code),
+            TerminalEvent::ContentChanged => {
+                let _ = self.screen_event_tx.send(TerminalEvent::ContentChanged);
+            }
+            TerminalEvent::TitleChanged(_) => {
+                let _ = self.screen_event_tx.send(event.clone());
+                let _ = self.event_tx.send(event);
+            }
+            other => {
+                let _ = self.event_tx.send(other);
+            }
+        }
     }
 
-    /// Subscribe to output stream
+    /// Subscribe to output stream, optionally replaying retained chunks after
+    /// `after_seq`. Returns `Err(missed)` if the requested cursor fell out of
+    /// the retention buffer or is ahead of the session's sequence counter.
+    pub fn subscribe_output_after(
+        &self,
+        after_seq: Option<u64>,
+    ) -> std::result::Result<(Vec<OutputData>, broadcast::Receiver<OutputData>), u64> {
+        let history = self.output_history.lock();
+        let replay = match after_seq {
+            Some(seq) => history.replay_after(seq)?,
+            None => Vec::new(),
+        };
+        let rx = self.output_tx.subscribe();
+        Ok((replay, rx))
+    }
+
+    /// Subscribe to output stream without replay
     pub fn subscribe_output(&self) -> broadcast::Receiver<OutputData> {
         self.output_tx.subscribe()
     }
 
-    /// Subscribe to event stream
+    /// Subscribe to event stream (excludes high-rate `ContentChanged`)
     pub fn subscribe_events(&self) -> broadcast::Receiver<TerminalEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Subscribe to screen-update events (`ContentChanged` and `TitleChanged`)
+    pub fn subscribe_screen_events(&self) -> broadcast::Receiver<TerminalEvent> {
+        self.screen_event_tx.subscribe()
+    }
+
+    /// Subscribe to the sticky process exit status
+    pub fn subscribe_exit(&self) -> watch::Receiver<Option<u32>> {
+        self.exit_tx.subscribe()
     }
 
     /// Handle a key press and return the escape sequence

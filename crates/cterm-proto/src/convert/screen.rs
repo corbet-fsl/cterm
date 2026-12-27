@@ -333,6 +333,7 @@ pub fn screen_to_proto(screen: &Screen, include_scrollback: bool) -> proto::GetS
         images: terminal_images_to_proto(screen),
         extra_cursors: screen.extra_cursors().map(extra_cursor_to_proto).collect(),
         extra_cursor_colors: Some(extra_cursor_colors_to_proto(screen.extra_cursor_colors())),
+        output_sequence: 0,
     }
 }
 
@@ -682,6 +683,7 @@ pub fn screen_to_text(
 /// Restores full screen content including visible rows, scrollback,
 /// cursor position, title, and terminal modes from the proto snapshot.
 pub fn apply_screen_snapshot(terminal: &mut Terminal, screen_data: &proto::GetScreenResponse) {
+    terminal.reset_parser();
     let screen = terminal.screen_mut();
 
     // Resize if needed
@@ -1502,5 +1504,36 @@ mod tests {
         // The power-on default (stream) round-trips as `true`.
         let fresh = screen_to_proto(Terminal::new(8, 2, ScreenConfig::default()).screen(), false);
         assert!(fresh.modes.as_ref().unwrap().attribute_change_stream);
+    }
+
+    #[test]
+    fn apply_screen_snapshot_resets_wedged_vt_parser() {
+        let mut terminal = Terminal::new(20, 2, ScreenConfig::default());
+        terminal.process_mirror(b"\x1b]0;unterminated");
+        terminal.process_mirror(b"swallowed");
+        let row0_before: String = (0..20)
+            .filter_map(|c| terminal.screen().grid().get(0, c))
+            .map(|cell| cell.text())
+            .collect();
+        assert!(
+            row0_before.trim().is_empty(),
+            "expected text inside unterminated OSC to be swallowed, got {row0_before:?}"
+        );
+
+        let empty = proto::GetScreenResponse {
+            cols: 20,
+            rows: 2,
+            ..Default::default()
+        };
+        apply_screen_snapshot(&mut terminal, &empty);
+        terminal.process_mirror(b"recovered");
+        let row0_after: String = (0..20)
+            .filter_map(|c| terminal.screen().grid().get(0, c))
+            .map(|cell| cell.text())
+            .collect();
+        assert!(
+            row0_after.starts_with("recovered"),
+            "expected parser reset after snapshot, got {row0_after:?}"
+        );
     }
 }

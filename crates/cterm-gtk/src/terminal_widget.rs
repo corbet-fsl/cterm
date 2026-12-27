@@ -2421,6 +2421,7 @@ impl TerminalWidget {
                 ..Default::default()
             },
             false,
+            Some(0),
         );
         widget.setup_daemon_resize(cmd_tx);
 
@@ -2511,6 +2512,7 @@ impl TerminalWidget {
         };
 
         let daemon_socket = recon.handle.socket_path().map(|p| p.to_owned());
+        let initial_output_seq = recon.screen.as_ref().map(|s| s.output_sequence);
         widget.set_background_image(
             config.appearance.background_image.as_deref(),
             config.appearance.background_image_opacity,
@@ -2532,6 +2534,7 @@ impl TerminalWidget {
                 ..Default::default()
             },
             true,
+            initial_output_seq,
         );
         widget.setup_daemon_resize(cmd_tx);
 
@@ -2554,6 +2557,7 @@ impl TerminalWidget {
         base_palette: ColorPalette,
         frontend_state: cterm_core::FrontendState,
         release_snapshot_attachment: bool,
+        initial_output_seq: Option<u64>,
     ) {
         let drawing_area = self.drawing_area.clone();
         let prompt_owner: glib::SendWeakRef<DrawingArea> = self.drawing_area.downgrade().into();
@@ -2768,98 +2772,119 @@ impl TerminalWidget {
                 let prompt_gate = Arc::new(tokio::sync::Semaphore::new(1));
                 let mut event_task = tokio::spawn(async move {
                     let mut file_transfer_prompts = tokio::task::JoinSet::new();
-                    match event_session.stream_events().await {
-                        Ok(mut stream) => {
-                            use tokio_stream::StreamExt;
-                            loop {
-                                while let Some(result) = file_transfer_prompts.try_join_next() {
-                                    if let Err(error) = result {
-                                        log::warn!("OSC 5113 consent task failed: {error}");
+                    let mut consecutive_lags = 0u32;
+                    'events: loop {
+                        match event_session.stream_events().await {
+                            Ok(mut stream) => {
+                                use tokio_stream::StreamExt;
+                                loop {
+                                    while let Some(result) = file_transfer_prompts.try_join_next() {
+                                        if let Err(error) = result {
+                                            log::warn!("OSC 5113 consent task failed: {error}");
+                                        }
                                     }
-                                }
-                                let result = tokio::select! {
-                                    biased;
-                                    changed = event_cancel_rx.changed() => {
-                                        let _ = changed;
-                                        break;
-                                    }
-                                    result = stream.next() => result,
-                                };
-                                let Some(result) = result else { break };
-                                if let Ok(event) = result {
-                                    match event.event {
-                                        Some(cterm_proto::proto::terminal_event::Event::ProcessExited(_)) => {
-                                            log::info!("Daemon reports process exited");
-                                            exit_notify_event.notify_one();
-                                            let _ = tx_events.send(PtyMessage::Exited);
+                                    let result = tokio::select! {
+                                        biased;
+                                        changed = event_cancel_rx.changed() => {
+                                            let _ = changed;
+                                            break 'events;
+                                        }
+                                        result = stream.next() => result,
+                                    };
+                                    let Some(result) = result else {
+                                        break 'events;
+                                    };
+                                    match result {
+                                        Ok(event) => {
+                                            consecutive_lags = 0;
+                                            match event.event {
+                                                Some(cterm_proto::proto::terminal_event::Event::ProcessExited(_)) => {
+                                                    log::info!("Daemon reports process exited");
+                                                    exit_notify_event.notify_one();
+                                                    let _ = tx_events.send(PtyMessage::Exited);
+                                                    break 'events;
+                                                }
+                                                Some(cterm_proto::proto::terminal_event::Event::Bell(_)) => {
+                                                    let _ = tx_events.send(PtyMessage::Bell);
+                                                }
+                                                Some(cterm_proto::proto::terminal_event::Event::SessionPrompt(prompt)) => {
+                                                    // Show a native dialog off the GTK main thread, then
+                                                    // send the user's reply back to the daemon.
+                                                    let p = prompt.clone();
+                                                    let (accept, secret) = tokio::task::spawn_blocking(move || {
+                                                        crate::ssh_prompt::show_ssh_prompt(&p)
+                                                    })
+                                                    .await
+                                                    .unwrap_or((false, None));
+                                                    let _ = event_session
+                                                        .respond_prompt(&prompt.prompt_id, accept, secret)
+                                                        .await;
+                                                }
+                                                Some(cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(prompt)) => {
+                                                    let request_id = prompt.request_id;
+                                                    let hostname = daemon_hostname.clone();
+                                                    let active = Arc::clone(&prompt_active_event);
+                                                    let owner = prompt_owner.clone();
+                                                    let cancel = event_cancel_rx.clone();
+                                                    let gate = Arc::clone(&prompt_gate);
+                                                    let prompt_session = event_session.clone();
+                                                    let expires_at = tokio::time::Instant::now()
+                                                        .checked_add(Duration::from_millis(prompt.expires_in_ms));
+                                                    file_transfer_prompts.spawn(async move {
+                                                        let approve = match expires_at {
+                                                            Some(expires_at) => crate::tty_file_transfer_prompt::resolve_tty_file_transfer_prompt(
+                                                                prompt,
+                                                                hostname,
+                                                                owner,
+                                                                active,
+                                                                cancel,
+                                                                gate,
+                                                                expires_at,
+                                                            ).await,
+                                                            None => false,
+                                                        };
+                                                        match tokio::time::timeout(
+                                                            Duration::from_secs(2),
+                                                            prompt_session.respond_tty_file_transfer_approval(
+                                                                request_id,
+                                                                approve,
+                                                            ),
+                                                        ).await {
+                                                            Ok(Ok(true)) => {}
+                                                            Ok(Ok(false)) => log::debug!(
+                                                                "OSC 5113 approval {request_id} was already resolved",
+                                                            ),
+                                                            Ok(Err(error)) => log::warn!(
+                                                                "Failed to answer OSC 5113 approval {request_id}: {error}",
+                                                            ),
+                                                            Err(_) => log::warn!(
+                                                                "Timed out answering OSC 5113 approval {request_id}",
+                                                            ),
+                                                        }
+                                                    });
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        Err(e) if cterm_client::is_data_loss_status(&e) => {
+                                            log::warn!("Daemon event stream lagged ({e}); resubscribing");
+                                            consecutive_lags = consecutive_lags.saturating_add(1);
                                             break;
                                         }
-                                        Some(cterm_proto::proto::terminal_event::Event::Bell(_)) => {
-                                            let _ = tx_events.send(PtyMessage::Bell);
+                                        Err(e) => {
+                                            log::warn!("Daemon event stream error: {e}");
+                                            break 'events;
                                         }
-                                        Some(cterm_proto::proto::terminal_event::Event::SessionPrompt(prompt)) => {
-                                            // Show a native dialog off the GTK main thread, then
-                                            // send the user's reply back to the daemon.
-                                            let p = prompt.clone();
-                                            let (accept, secret) = tokio::task::spawn_blocking(move || {
-                                                crate::ssh_prompt::show_ssh_prompt(&p)
-                                            })
-                                            .await
-                                            .unwrap_or((false, None));
-                                            let _ = event_session
-                                                .respond_prompt(&prompt.prompt_id, accept, secret)
-                                                .await;
-                                        }
-                                        Some(cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(prompt)) => {
-                                            let request_id = prompt.request_id;
-                                            let hostname = daemon_hostname.clone();
-                                            let active = Arc::clone(&prompt_active_event);
-                                            let owner = prompt_owner.clone();
-                                            let cancel = event_cancel_rx.clone();
-                                            let gate = Arc::clone(&prompt_gate);
-                                            let prompt_session = event_session.clone();
-                                            let expires_at = tokio::time::Instant::now()
-                                                .checked_add(Duration::from_millis(prompt.expires_in_ms));
-                                            file_transfer_prompts.spawn(async move {
-                                                let approve = match expires_at {
-                                                    Some(expires_at) => crate::tty_file_transfer_prompt::resolve_tty_file_transfer_prompt(
-                                                        prompt,
-                                                        hostname,
-                                                        owner,
-                                                        active,
-                                                        cancel,
-                                                        gate,
-                                                        expires_at,
-                                                    ).await,
-                                                    None => false,
-                                                };
-                                                match tokio::time::timeout(
-                                                    Duration::from_secs(2),
-                                                    prompt_session.respond_tty_file_transfer_approval(
-                                                        request_id,
-                                                        approve,
-                                                    ),
-                                                ).await {
-                                                    Ok(Ok(true)) => {}
-                                                    Ok(Ok(false)) => log::debug!(
-                                                        "OSC 5113 approval {request_id} was already resolved",
-                                                    ),
-                                                    Ok(Err(error)) => log::warn!(
-                                                        "Failed to answer OSC 5113 approval {request_id}: {error}",
-                                                    ),
-                                                    Err(_) => log::warn!(
-                                                        "Timed out answering OSC 5113 approval {request_id}",
-                                                    ),
-                                                }
-                                            });
-                                        }
-                                        _ => {}
                                     }
                                 }
+                                if consecutive_lags >= 2 {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                }
                             }
-                        }
-                        Err(e) => {
-                            log::warn!("Failed to start daemon event stream: {}", e);
+                            Err(e) => {
+                                log::warn!("Failed to start daemon event stream: {}", e);
+                                break 'events;
+                            }
                         }
                     }
                     prompt_active_event.store(false, Ordering::Release);
@@ -2870,31 +2895,69 @@ impl TerminalWidget {
                     }
                 });
 
-                // Read output stream, cancellable by process exit notification
+                // Read output stream, cancellable by process exit notification.
+                // On DATA_LOSS (lag or evicted cursor), resync from a fresh
+                // snapshot and resume from its monotonic output_sequence.
                 tokio::select! {
                     _ = exit_notify.notified() => {
                         log::info!("Process exited, stopping output stream");
                     }
                     _ = async {
-                        match session.stream_output().await {
-                            Ok(mut stream) => {
-                                use tokio_stream::StreamExt;
-                                while let Some(result) = stream.next().await {
-                                    match result {
-                                        Ok(chunk) => {
-                                            if tx.send(PtyMessage::Data(chunk.data)).is_err() {
+                        let mut next_after_seq = initial_output_seq;
+                        let mut consecutive_resyncs = 0u32;
+                        loop {
+                            let needs_resync = match session.stream_output_after(next_after_seq).await {
+                                Ok(mut stream) => {
+                                    use tokio_stream::StreamExt;
+                                    let mut lagged = false;
+                                    while let Some(result) = stream.next().await {
+                                        match result {
+                                            Ok(chunk) => {
+                                                consecutive_resyncs = 0;
+                                                if tx.send(PtyMessage::Data(chunk.data)).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            Err(e) if cterm_client::is_data_loss_status(&e) => {
+                                                log::warn!("Daemon output stream lagged ({e}); resyncing from snapshot");
+                                                lagged = true;
                                                 break;
                                             }
-                                        }
-                                        Err(e) => {
-                                            log::error!("Daemon stream error: {}", e);
-                                            break;
+                                            Err(e) => {
+                                                log::error!("Daemon stream error: {}", e);
+                                                return;
+                                            }
                                         }
                                     }
+                                    lagged
                                 }
+                                Err(e) if e.is_data_loss() => {
+                                    log::warn!("Daemon output cursor evicted ({e}); resyncing from snapshot");
+                                    true
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to start daemon output stream: {}", e);
+                                    return;
+                                }
+                            };
+                            if !needs_resync {
+                                return;
                             }
-                            Err(e) => {
-                                log::error!("Failed to start daemon output stream: {}", e);
+                            consecutive_resyncs = consecutive_resyncs.saturating_add(1);
+                            if consecutive_resyncs >= 2 {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            match session.get_screen(true).await {
+                                Ok(screen) => {
+                                    next_after_seq = Some(screen.output_sequence);
+                                    if tx.send(PtyMessage::Resync(Box::new(screen))).is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to fetch snapshot for output resync: {}", e);
+                                    return;
+                                }
                             }
                         }
                     } => {}
@@ -3099,6 +3162,24 @@ impl TerminalWidget {
                             terminal_main.lock().screen_mut().dirty = false;
                             drawing_area.queue_draw();
                         }
+                    }
+                    PtyMessage::Resync(screen) => {
+                        let title = {
+                            let mut term = terminal_main.lock();
+                            cterm_app::daemon_session::apply_screen_snapshot(&mut term, &screen);
+                            term.screen_mut().dirty = false;
+                            let title = term.title().to_string();
+                            (!title.is_empty()).then_some(title)
+                        };
+                        if let Some(title) = title {
+                            if let Some(ref callback) = *on_title_change.borrow() {
+                                callback(&title);
+                            }
+                        }
+                        blink_clock
+                            .borrow_mut()
+                            .rearm_cursor(blink_started.elapsed());
+                        drawing_area.queue_draw();
                     }
                     PtyMessage::Bell => {
                         ring_visual_bell(
@@ -3547,6 +3628,7 @@ fn calculate_cell_dimensions(font_family: &str, font_size: f64) -> CellDimension
 /// Messages from PTY reader thread
 enum PtyMessage {
     Data(Vec<u8>),
+    Resync(Box<cterm_proto::proto::GetScreenResponse>),
     Bell,
     Exited,
 }

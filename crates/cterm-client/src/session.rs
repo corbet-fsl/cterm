@@ -278,18 +278,28 @@ impl SessionHandle {
         Ok(())
     }
 
-    /// Subscribe to raw PTY output
-    pub async fn stream_output(&self) -> Result<tonic::Streaming<OutputChunk>> {
+    /// Subscribe to raw PTY output starting after an optional sequence cursor
+    /// from `GetScreenResponse.output_sequence`.
+    pub async fn stream_output_after(
+        &self,
+        after_sequence: Option<u64>,
+    ) -> Result<tonic::Streaming<OutputChunk>> {
         let response = self
             .client
             .lock()
             .await
             .stream_output(StreamOutputRequest {
                 session_id: self.session_id.clone(),
+                after_sequence,
             })
             .await?;
 
         Ok(response.into_inner())
+    }
+
+    /// Subscribe to raw PTY output
+    pub async fn stream_output(&self) -> Result<tonic::Streaming<OutputChunk>> {
+        self.stream_output_after(None).await
     }
 
     /// Subscribe to terminal events (title changes, bell, process exit, etc.)

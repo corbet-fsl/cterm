@@ -653,6 +653,13 @@ impl Default for SessionManager {
 }
 
 #[cfg(test)]
+impl SessionManager {
+    pub(crate) fn insert_test_session(&self, session: Arc<SessionState>) {
+        self.sessions.write().insert(session.id.clone(), session);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

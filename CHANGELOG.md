@@ -33,6 +33,11 @@ is omitted for readability.
 - GTK: terminal bell events (`\x07`) no longer deadlock the main thread by
   re-locking the non-reentrant terminal mutex inside `setup_daemon_reader`;
   bell and title callbacks are now deferred until after the lock is released.
+- `ctermd` output and event streams now fail with `DATA_LOSS` on broadcast lag
+  instead of silently dropping chunks, isolate `ProcessExited` (sticky) and
+  `ContentChanged` from the general event channel, and stamp snapshots with a
+  monotonic `output_sequence` cursor so clients replay gaps or resync with a
+  reset VT parser.
 - `RemoteManager` now caches SSH tunnel handles and registry keys instead of
   runtime-bound gRPC channels, dials fresh channels on the caller's runtime,
   evicts and reconnects dead tunnels, and avoids holding the global map lock

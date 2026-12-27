@@ -183,6 +183,14 @@ impl Terminal {
         events
     }
 
+    /// Reset the VT parser and pending sync-update state before applying an
+    /// authoritative screen snapshot (e.g. after output stream lag).
+    pub fn reset_parser(&mut self) {
+        self.parser = Parser::new();
+        self.synchronized_update_deadline = None;
+        self.content_change_pending = false;
+    }
+
     /// Parse input and update the screen, RETURNING any pending PTY responses
     /// (e.g. DSR/DA/cursor reports) instead of writing them back to the PTY.
     ///

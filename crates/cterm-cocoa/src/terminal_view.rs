@@ -243,6 +243,7 @@ struct DaemonReaderContext {
     daemon_socket: Option<std::path::PathBuf>,
     base_palette: cterm_core::ColorPalette,
     frontend_state: cterm_core::FrontendState,
+    initial_output_seq: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -1960,6 +1961,7 @@ impl TerminalView {
                 daemon_socket,
                 base_palette,
                 frontend_state,
+                initial_output_seq: Some(0),
             });
         });
 
@@ -2042,6 +2044,7 @@ impl TerminalView {
         this.set_session_id(Some(sid.clone()));
         *this.ivars().daemon_cmd_tx.borrow_mut() = Some(cmd_tx);
         let daemon_socket = recon.handle.socket_path().map(|p| p.to_owned());
+        let initial_output_seq = recon.screen.as_ref().map(|s| s.output_sequence);
         *this.ivars().daemon_socket.borrow_mut() = daemon_socket.clone();
         if session_is_remote && daemon_socket.is_some() {
             this.ivars().pane_session_context.borrow_mut().remote_daemon = true;
@@ -2065,6 +2068,7 @@ impl TerminalView {
                 daemon_socket,
                 base_palette,
                 frontend_state,
+                initial_output_seq,
             });
         });
 
@@ -2094,6 +2098,7 @@ impl TerminalView {
             daemon_socket,
             base_palette,
             frontend_state,
+            initial_output_seq,
         } = context;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2276,127 +2281,145 @@ impl TerminalView {
             let event_state = Arc::clone(&state);
             let event_task = tokio::spawn(async move {
                 let mut file_transfer_prompts = tokio::task::JoinSet::new();
-                match event_session.stream_events().await {
-                    Ok(mut stream) => {
-                        use tokio_stream::StreamExt;
-                        loop {
-                            while let Some(result) = file_transfer_prompts.try_join_next() {
-                                if let Err(error) = result {
-                                    log::warn!("OSC 5113 consent task failed: {error}");
+                let mut consecutive_lags = 0u32;
+                'events: loop {
+                    match event_session.stream_events().await {
+                        Ok(mut stream) => {
+                            use tokio_stream::StreamExt;
+                            loop {
+                                while let Some(result) = file_transfer_prompts.try_join_next() {
+                                    if let Err(error) = result {
+                                        log::warn!("OSC 5113 consent task failed: {error}");
+                                    }
+                                }
+                                let result = tokio::select! {
+                                    biased;
+                                    changed = event_cancel_rx.changed() => {
+                                        if changed.is_err() || *event_cancel_rx.borrow() {
+                                            break 'events;
+                                        }
+                                        continue;
+                                    }
+                                    result = stream.next() => result,
+                                };
+                                let Some(result) = result else {
+                                    break 'events;
+                                };
+                                match result {
+                                    Ok(event) => {
+                                        consecutive_lags = 0;
+                                        match event.event {
+                                            Some(
+                                                cterm_proto::proto::terminal_event::Event::ProcessExited(_),
+                                            ) => {
+                                                log::info!("Daemon reports process exited");
+                                                exit_notify_event.notify_one();
+                                                break 'events;
+                                            }
+                                            Some(
+                                                cterm_proto::proto::terminal_event::Event::SessionPrompt(
+                                                    prompt,
+                                                ),
+                                            ) => {
+                                                // Show the prompt on the main thread, then
+                                                // send the user's reply back to the daemon.
+                                                let (tx, rx) = std::sync::mpsc::channel();
+                                                let prompt_for_ui = prompt.clone();
+                                                dispatch2::Queue::main().exec_async(move || {
+                                                    let mtm =
+                                                        unsafe { MainThreadMarker::new_unchecked() };
+                                                    let _ = tx.send(crate::ssh_prompt::show_ssh_prompt(
+                                                        mtm,
+                                                        &prompt_for_ui,
+                                                    ));
+                                                });
+                                                let reply = tokio::task::spawn_blocking(move || {
+                                                    rx.recv().ok()
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                                let (accept, secret) =
+                                                    reply.unwrap_or((false, None));
+                                                let _ = event_session
+                                                    .respond_prompt(&prompt.prompt_id, accept, secret)
+                                                    .await;
+                                            }
+                                            Some(
+                                                cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(
+                                                    prompt,
+                                                ),
+                                            ) => {
+                                                // Do not block event delivery while consent is pending: the
+                                                // daemon may issue several bounded sessions and each expiry
+                                                // starts when its event arrives, not when a prior alert ends.
+                                                let prompt_session = event_session.clone();
+                                                let prompt_cancel = event_cancel_rx.clone();
+                                                let prompt_state = Arc::clone(&event_state);
+                                                let daemon_host = event_session.hostname().to_string();
+                                                // Anchor expiry when the event is received, before the
+                                                // spawned task can be delayed by other ready events.
+                                                let expires_at = tokio::time::Instant::now().checked_add(
+                                                    Duration::from_millis(prompt.expires_in_ms),
+                                                );
+                                                file_transfer_prompts.spawn(async move {
+                                                    let request_id = prompt.request_id;
+                                                    let approve = request_tty_file_transfer_consent(
+                                                        view_ptr,
+                                                        prompt_state,
+                                                        prompt,
+                                                        daemon_host,
+                                                        prompt_cancel,
+                                                        expires_at,
+                                                    )
+                                                    .await;
+                                                    match tokio::time::timeout(
+                                                        TTY_FILE_TRANSFER_RESPONSE_TIMEOUT,
+                                                        prompt_session.respond_tty_file_transfer_approval(
+                                                            request_id,
+                                                            approve,
+                                                        ),
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(Ok(true)) => {}
+                                                        Ok(Ok(false)) => log::debug!(
+                                                            "OSC 5113 approval request {request_id} was already resolved"
+                                                        ),
+                                                        Ok(Err(error)) => log::warn!(
+                                                            "Failed to send OSC 5113 approval response: {error}"
+                                                        ),
+                                                        Err(_) => log::warn!(
+                                                            "Timed out sending OSC 5113 approval response"
+                                                        ),
+                                                    }
+                                                });
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Err(error) if cterm_client::is_data_loss_status(&error) => {
+                                        log::warn!("Daemon event stream lagged ({error}); resubscribing");
+                                        consecutive_lags = consecutive_lags.saturating_add(1);
+                                        break;
+                                    }
+                                    Err(error) => {
+                                        log::warn!("Daemon event stream error: {error}");
+                                        break 'events;
+                                    }
                                 }
                             }
-                            let result = tokio::select! {
-                                biased;
-                                changed = event_cancel_rx.changed() => {
-                                    if changed.is_err() || *event_cancel_rx.borrow() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                result = stream.next() => result,
-                            };
-                            let Some(result) = result else {
-                                break;
-                            };
-                            match result {
-                                Ok(event) => match event.event {
-                                    Some(
-                                        cterm_proto::proto::terminal_event::Event::ProcessExited(_),
-                                    ) => {
-                                        log::info!("Daemon reports process exited");
-                                        exit_notify_event.notify_one();
-                                        break;
-                                    }
-                                    Some(
-                                        cterm_proto::proto::terminal_event::Event::SessionPrompt(
-                                            prompt,
-                                        ),
-                                    ) => {
-                                        // Show the prompt on the main thread, then
-                                        // send the user's reply back to the daemon.
-                                        let (tx, rx) = std::sync::mpsc::channel();
-                                        let prompt_for_ui = prompt.clone();
-                                        dispatch2::Queue::main().exec_async(move || {
-                                            let mtm =
-                                                unsafe { MainThreadMarker::new_unchecked() };
-                                            let _ = tx.send(crate::ssh_prompt::show_ssh_prompt(
-                                                mtm,
-                                                &prompt_for_ui,
-                                            ));
-                                        });
-                                        let reply = tokio::task::spawn_blocking(move || {
-                                            rx.recv().ok()
-                                        })
-                                        .await
-                                        .ok()
-                                        .flatten();
-                                        let (accept, secret) =
-                                            reply.unwrap_or((false, None));
-                                        let _ = event_session
-                                            .respond_prompt(&prompt.prompt_id, accept, secret)
-                                            .await;
-                                    }
-                                    Some(
-                                        cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(
-                                            prompt,
-                                        ),
-                                    ) => {
-                                        // Do not block event delivery while consent is pending: the
-                                        // daemon may issue several bounded sessions and each expiry
-                                        // starts when its event arrives, not when a prior alert ends.
-                                        let prompt_session = event_session.clone();
-                                        let prompt_cancel = event_cancel_rx.clone();
-                                        let prompt_state = Arc::clone(&event_state);
-                                        let daemon_host = event_session.hostname().to_string();
-                                        // Anchor expiry when the event is received, before the
-                                        // spawned task can be delayed by other ready events.
-                                        let expires_at = tokio::time::Instant::now().checked_add(
-                                            Duration::from_millis(prompt.expires_in_ms),
-                                        );
-                                        file_transfer_prompts.spawn(async move {
-                                            let request_id = prompt.request_id;
-                                            let approve = request_tty_file_transfer_consent(
-                                                view_ptr,
-                                                prompt_state,
-                                                prompt,
-                                                daemon_host,
-                                                prompt_cancel,
-                                                expires_at,
-                                            )
-                                            .await;
-                                            match tokio::time::timeout(
-                                                TTY_FILE_TRANSFER_RESPONSE_TIMEOUT,
-                                                prompt_session.respond_tty_file_transfer_approval(
-                                                    request_id,
-                                                    approve,
-                                                ),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok(true)) => {}
-                                                Ok(Ok(false)) => log::debug!(
-                                                    "OSC 5113 approval request {request_id} was already resolved"
-                                                ),
-                                                Ok(Err(error)) => log::warn!(
-                                                    "Failed to send OSC 5113 approval response: {error}"
-                                                ),
-                                                Err(_) => log::warn!(
-                                                    "Timed out sending OSC 5113 approval response"
-                                                ),
-                                            }
-                                        });
-                                    }
-                                    _ => {}
-                                },
-                                Err(error) => {
-                                    log::warn!("Daemon event stream error: {error}");
-                                    break;
-                                }
+                            if *event_cancel_rx.borrow() {
+                                break 'events;
+                            }
+                            if consecutive_lags >= 2 {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
                             }
                         }
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to start daemon event stream: {}", e);
+                        Err(e) => {
+                            log::warn!("Failed to start daemon event stream: {}", e);
+                            break 'events;
+                        }
                     }
                 }
 
@@ -2430,94 +2453,146 @@ impl TerminalView {
                     log::debug!("View invalidated, stopping daemon reader");
                 }
                 _ = async {
-                    match session.stream_output().await {
-                        Ok(mut stream) => {
-                            use tokio_stream::StreamExt;
-                            while let Some(result) = stream.next().await {
-                                match result {
-                                    Ok(chunk) => {
-                                        let mut term = terminal.lock();
-                                        let events = term.process_mirror(&chunk.data);
-                                        let mut content_changed = false;
-                                        // Rich-clipboard reads need a main-thread
-                                        // consent sheet, which cannot run under
-                                        // the terminal lock held here, so they
-                                        // are collected and routed after
-                                        // `drop(term)` below (mirroring GTK).
-                                        let mut deferred_rich = Vec::new();
+                    let mut next_after_seq = initial_output_seq;
+                    let mut consecutive_resyncs = 0u32;
+                    loop {
+                        let needs_resync = match session.stream_output_after(next_after_seq).await {
+                            Ok(mut stream) => {
+                                use tokio_stream::StreamExt;
+                                let mut lagged = false;
+                                while let Some(result) = stream.next().await {
+                                    match result {
+                                        Ok(chunk) => {
+                                            consecutive_resyncs = 0;
+                                            let mut term = terminal.lock();
+                                            let events = term.process_mirror(&chunk.data);
+                                            let mut content_changed = false;
+                                            // Rich-clipboard reads need a main-thread
+                                            // consent sheet, which cannot run under
+                                            // the terminal lock held here, so they
+                                            // are collected and routed after
+                                            // `drop(term)` below (mirroring GTK).
+                                            let mut deferred_rich = Vec::new();
 
-                                        for event in events {
-                                            match event {
-                                                TerminalEvent::TitleChanged(ref title) => {
-                                                    // `state.title` is the pane's durable display
-                                                    // title. Once locked, OSC titles must not
-                                                    // replace it merely because this pane later
-                                                    // regains focus or is serialized for upgrade.
-                                                    if !state.title_locked.load(Ordering::Relaxed) {
-                                                        if let Ok(mut current_title) = state.title.write() {
-                                                            *current_title = title.clone();
+                                            for event in events {
+                                                match event {
+                                                    TerminalEvent::TitleChanged(ref title) => {
+                                                        // `state.title` is the pane's durable display
+                                                        // title. Once locked, OSC titles must not
+                                                        // replace it merely because this pane later
+                                                        // regains focus or is serialized for upgrade.
+                                                        if !state.title_locked.load(Ordering::Relaxed) {
+                                                            if let Ok(mut current_title) = state.title.write() {
+                                                                *current_title = title.clone();
+                                                            }
+                                                            state.title_changed.store(true, Ordering::Relaxed);
                                                         }
-                                                        state.title_changed.store(true, Ordering::Relaxed);
                                                     }
-                                                }
-                                                TerminalEvent::Bell => {
-                                                    arm_visual_bell_flash(&term, &state);
-                                                    state.bell_changed.store(true, Ordering::Relaxed);
-                                                }
-                                                TerminalEvent::DesktopNotification(notification) => {
-                                                    if let Ok(mut pending) = state.pending_notifications.lock() {
-                                                        pending.push(notification);
+                                                    TerminalEvent::Bell => {
+                                                        arm_visual_bell_flash(&term, &state);
+                                                        state.bell_changed.store(true, Ordering::Relaxed);
                                                     }
-                                                }
-                                                TerminalEvent::DndCommand(command) => {
-                                                    if let Ok(mut pending) = state.pending_dnd_commands.lock() {
-                                                        pending.push(command);
+                                                    TerminalEvent::DesktopNotification(notification) => {
+                                                        if let Ok(mut pending) = state.pending_notifications.lock() {
+                                                            pending.push(notification);
+                                                        }
                                                     }
+                                                    TerminalEvent::DndCommand(command) => {
+                                                        if let Ok(mut pending) = state.pending_dnd_commands.lock() {
+                                                            pending.push(command);
+                                                        }
+                                                    }
+                                                    TerminalEvent::ContentChanged => {
+                                                        content_changed = true;
+                                                    }
+                                                    TerminalEvent::RichClipboardRequest(op) => {
+                                                        deferred_rich.push(op);
+                                                    }
+                                                    _ => {}
                                                 }
-                                                TerminalEvent::ContentChanged => {
-                                                    content_changed = true;
-                                                }
-                                                TerminalEvent::RichClipboardRequest(op) => {
-                                                    deferred_rich.push(op);
-                                                }
-                                                _ => {}
+                                            }
+
+                                            // Core clears the flag when it emits
+                                            // the Bell event above; this covers
+                                            // any path that set the flag without
+                                            // one, mirroring the GTK bell check.
+                                            if term.screen().bell {
+                                                term.screen_mut().bell = false;
+                                                arm_visual_bell_flash(&term, &state);
+                                                state.bell_changed.store(true, Ordering::Relaxed);
+                                            }
+
+                                            drop(term);
+                                            for op in deferred_rich {
+                                                Self::handle_rich_clipboard_request(
+                                                    &terminal,
+                                                    &state,
+                                                    view_ptr,
+                                                    event_cancel_tx.subscribe(),
+                                                    op,
+                                                );
+                                            }
+                                            if content_changed {
+                                                state.cursor_rearm.store(true, Ordering::Relaxed);
+                                                state.needs_redraw.store(true, Ordering::Relaxed);
                                             }
                                         }
-
-                                        // Core clears the flag when it emits
-                                        // the Bell event above; this covers
-                                        // any path that set the flag without
-                                        // one, mirroring the GTK bell check.
-                                        if term.screen().bell {
-                                            term.screen_mut().bell = false;
-                                            arm_visual_bell_flash(&term, &state);
-                                            state.bell_changed.store(true, Ordering::Relaxed);
+                                        Err(e) if cterm_client::is_data_loss_status(&e) => {
+                                            log::warn!("Daemon output stream lagged ({e}); resyncing from snapshot");
+                                            lagged = true;
+                                            break;
                                         }
-
-                                        drop(term);
-                                        for op in deferred_rich {
-                                            Self::handle_rich_clipboard_request(
-                                                &terminal,
-                                                &state,
-                                                view_ptr,
-                                                event_cancel_tx.subscribe(),
-                                                op,
-                                            );
+                                        Err(e) => {
+                                            log::error!("Daemon stream error: {}", e);
+                                            return;
                                         }
-                                        if content_changed {
-                                            state.cursor_rearm.store(true, Ordering::Relaxed);
-                                            state.needs_redraw.store(true, Ordering::Relaxed);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::error!("Daemon stream error: {}", e);
-                                        break;
                                     }
                                 }
+                                lagged
                             }
+                            Err(e) if e.is_data_loss() => {
+                                log::warn!("Daemon output cursor evicted ({e}); resyncing from snapshot");
+                                true
+                            }
+                            Err(e) => {
+                                log::error!("Failed to start daemon output stream: {}", e);
+                                return;
+                            }
+                        };
+                        if !needs_resync {
+                            return;
                         }
-                        Err(e) => {
-                            log::error!("Failed to start daemon output stream: {}", e);
+                        consecutive_resyncs = consecutive_resyncs.saturating_add(1);
+                        if consecutive_resyncs >= 2 {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        match session.get_screen(true).await {
+                            Ok(screen) => {
+                                next_after_seq = Some(screen.output_sequence);
+                                let title = {
+                                    let mut term = terminal.lock();
+                                    cterm_app::daemon_session::apply_screen_snapshot(
+                                        &mut term,
+                                        &screen,
+                                    );
+                                    let title = term.title().to_string();
+                                    (!title.is_empty()).then_some(title)
+                                };
+                                if let Some(title) = title {
+                                    if !state.title_locked.load(Ordering::Relaxed) {
+                                        if let Ok(mut current_title) = state.title.write() {
+                                            *current_title = title;
+                                        }
+                                        state.title_changed.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                state.cursor_rearm.store(true, Ordering::Relaxed);
+                                state.needs_redraw.store(true, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                log::error!("Failed to fetch snapshot for output resync: {}", e);
+                                return;
+                            }
                         }
                     }
                 } => {}

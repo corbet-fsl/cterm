@@ -1703,6 +1703,7 @@ impl WindowState {
 
         let hwnd = self.hwnd.0 as usize;
         let sid = session_id.to_string();
+        let initial_output_seq = screen_snapshot.as_ref().map(|s| s.output_sequence);
         let reader_handle = start_daemon_attach_thread(
             hwnd,
             source_id,
@@ -1714,6 +1715,7 @@ impl WindowState {
             None, // local sessions only for now
             base_palette,
             frontend_state,
+            initial_output_seq,
         );
 
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -1836,6 +1838,7 @@ impl WindowState {
         let source_id = self.allocate_source_id();
 
         let context = self.restored_daemon_context(pane_state, daemon_socket.clone(), cols, rows);
+        let initial_output_seq = screen_snapshot.as_ref().map(|s| s.output_sequence);
         let reader_handle = start_daemon_attach_thread(
             self.hwnd.0 as usize,
             source_id,
@@ -1847,6 +1850,7 @@ impl WindowState {
             daemon_socket.clone(),
             base_palette,
             frontend_state,
+            initial_output_seq,
         );
         Some(PaneEntry {
             source_id,
@@ -5877,7 +5881,7 @@ fn start_daemon_create_thread(
                 },
             );
 
-            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx).await;
+            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx, Some(0)).await;
         });
     })
 }
@@ -5898,6 +5902,7 @@ fn start_daemon_attach_thread(
     daemon_socket: Option<std::path::PathBuf>,
     base_palette: ColorPalette,
     frontend_state: cterm_core::FrontendState,
+    initial_output_seq: Option<u64>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -5948,7 +5953,7 @@ fn start_daemon_attach_thread(
                 log::warn!("Failed to synchronize frontend state with daemon: {error}");
             }
 
-            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx).await;
+            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx, initial_output_seq).await;
         });
     })
 }
@@ -5960,6 +5965,7 @@ async fn run_daemon_io_loop(
     terminal: Arc<Mutex<Terminal>>,
     session: cterm_client::SessionHandle,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<DaemonCmd>,
+    initial_output_seq: Option<u64>,
 ) {
     // Shared cancellation for process exit and explicit frontend detach.
     let exit_notify = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -6085,168 +6091,228 @@ async fn run_daemon_io_loop(
     let event_session = session.clone();
     let exit_notify_event = std::sync::Arc::clone(&exit_notify);
     let event_task = tokio::spawn(async move {
-        match event_session.stream_events().await {
-            Ok(mut stream) => {
-                use futures::StreamExt;
-                while let Some(result) = stream.next().await {
-                    if let Ok(event) = result {
-                        match event.event {
-                            Some(cterm_proto::proto::terminal_event::Event::ProcessExited(_)) => {
-                                log::info!("Daemon reports process exited");
-                                exit_notify_event.notify_one();
+        let mut consecutive_lags = 0u32;
+        'events: loop {
+            match event_session.stream_events().await {
+                Ok(mut stream) => {
+                    use futures::StreamExt;
+                    while let Some(result) = stream.next().await {
+                        match result {
+                            Ok(event) => {
+                                consecutive_lags = 0;
+                                match event.event {
+                                    Some(cterm_proto::proto::terminal_event::Event::ProcessExited(_)) => {
+                                        log::info!("Daemon reports process exited");
+                                        exit_notify_event.notify_one();
+                                        break 'events;
+                                    }
+                                    Some(cterm_proto::proto::terminal_event::Event::SessionPrompt(
+                                        prompt,
+                                    )) => {
+                                        // Show a native modal dialog (off the async worker), then send
+                                        // the user's reply back to the daemon.
+                                        let p = prompt.clone();
+                                        let (accept, secret) = tokio::task::spawn_blocking(move || {
+                                            crate::ssh_prompt::show_ssh_prompt(&p)
+                                        })
+                                        .await
+                                        .unwrap_or((false, None));
+                                        let _ = event_session
+                                            .respond_prompt(&prompt.prompt_id, accept, secret)
+                                            .await;
+                                    }
+                                    Some(
+                                        cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(
+                                            prompt,
+                                        ),
+                                    ) => {
+                                        let request_id = prompt.request_id;
+                                        let posted = post_tty_file_transfer_prompt(
+                                            hwnd,
+                                            source_id,
+                                            event_session.session_id().to_string(),
+                                            event_session.hostname().to_string(),
+                                            prompt,
+                                        );
+                                        let decision = tokio::time::timeout_at(
+                                            tokio::time::Instant::from_std(posted.expires_at),
+                                            posted.decision_rx,
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(Result::ok)
+                                        .unwrap_or(false);
+                                        if let Some(token) = posted.token {
+                                            tty_file_transfer_prompt_registry().cancel_token(hwnd, token);
+                                        }
+                                        match event_session
+                                            .respond_tty_file_transfer_approval(request_id, decision)
+                                            .await
+                                        {
+                                            Ok(true) => {}
+                                            Ok(false) => log::warn!(
+                                                "OSC 5113 approval {} was already expired or unknown",
+                                                request_id
+                                            ),
+                                            Err(error) => log::warn!(
+                                                "Failed to answer OSC 5113 approval {}: {}",
+                                                request_id,
+                                                error
+                                            ),
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(error) if cterm_client::is_data_loss_status(&error) => {
+                                log::warn!("Daemon event stream lagged ({error}); resubscribing");
+                                consecutive_lags = consecutive_lags.saturating_add(1);
                                 break;
                             }
-                            Some(cterm_proto::proto::terminal_event::Event::SessionPrompt(
-                                prompt,
-                            )) => {
-                                // Show a native modal dialog (off the async worker), then send
-                                // the user's reply back to the daemon.
-                                let p = prompt.clone();
-                                let (accept, secret) = tokio::task::spawn_blocking(move || {
-                                    crate::ssh_prompt::show_ssh_prompt(&p)
-                                })
-                                .await
-                                .unwrap_or((false, None));
-                                let _ = event_session
-                                    .respond_prompt(&prompt.prompt_id, accept, secret)
-                                    .await;
+                            Err(error) => {
+                                log::warn!("Daemon event stream error: {error}");
+                                break 'events;
                             }
-                            Some(
-                                cterm_proto::proto::terminal_event::Event::TtyFileTransferApproval(
-                                    prompt,
-                                ),
-                            ) => {
-                                let request_id = prompt.request_id;
-                                let posted = post_tty_file_transfer_prompt(
-                                    hwnd,
-                                    source_id,
-                                    event_session.session_id().to_string(),
-                                    event_session.hostname().to_string(),
-                                    prompt,
-                                );
-                                let decision = tokio::time::timeout_at(
-                                    tokio::time::Instant::from_std(posted.expires_at),
-                                    posted.decision_rx,
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .unwrap_or(false);
-                                if let Some(token) = posted.token {
-                                    tty_file_transfer_prompt_registry().cancel_token(hwnd, token);
-                                }
-                                match event_session
-                                    .respond_tty_file_transfer_approval(request_id, decision)
-                                    .await
-                                {
-                                    Ok(true) => {}
-                                    Ok(false) => log::warn!(
-                                        "OSC 5113 approval {} was already expired or unknown",
-                                        request_id
-                                    ),
-                                    Err(error) => log::warn!(
-                                        "Failed to answer OSC 5113 approval {}: {}",
-                                        request_id,
-                                        error
-                                    ),
-                                }
-                            }
-                            _ => {}
                         }
                     }
+                    if consecutive_lags >= 2 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
                 }
-            }
-            Err(e) => {
-                log::warn!("Failed to start daemon event stream: {}", e);
+                Err(e) => {
+                    log::warn!("Failed to start daemon event stream: {}", e);
+                    break 'events;
+                }
             }
         }
     });
 
-    // Read output stream, cancellable by process exit notification
+    // Read output stream, cancellable by process exit notification.
+    // On DATA_LOSS (lag or evicted cursor), resync from a fresh snapshot and
+    // resume from its monotonic output_sequence.
     tokio::select! {
         _ = exit_notify.notified() => {
             log::info!("Process exited, stopping daemon output stream");
         }
         _ = async {
-            match session.stream_output().await {
-                Ok(mut stream) => {
-                    use futures::StreamExt;
-                    let mut sync_watchdog =
-                        tokio::time::interval(Duration::from_millis(16));
-                    sync_watchdog.set_missed_tick_behavior(
-                        tokio::time::MissedTickBehavior::Skip,
-                    );
-                    loop {
-                        tokio::select! {
-                            result = stream.next() => {
-                                let Some(result) = result else { break };
-                                match result {
-                                    Ok(chunk) => {
-                                    let mut term = terminal.lock().unwrap();
-                                    let events = term.process_mirror(&chunk.data);
-                                    let mut content_changed = false;
-                                    // Rich-clipboard consent prompts run
-                                    // off-thread and must not hold the
-                                    // terminal lock (see
-                                    // handle_rich_clipboard_request).
-                                    let mut deferred_rich = Vec::new();
-                                    for event in events {
-                                        match event {
-                                            TerminalEvent::TitleChanged(_) => {
-                                                post_message(hwnd, WM_APP_TITLE_CHANGED, source_id);
+            let mut next_after_seq = initial_output_seq;
+            let mut consecutive_resyncs = 0u32;
+            let mut sync_watchdog =
+                tokio::time::interval(Duration::from_millis(16));
+            sync_watchdog.set_missed_tick_behavior(
+                tokio::time::MissedTickBehavior::Skip,
+            );
+            loop {
+                let needs_resync = match session.stream_output_after(next_after_seq).await {
+                    Ok(mut stream) => {
+                        use futures::StreamExt;
+                        let mut lagged = false;
+                        loop {
+                            tokio::select! {
+                                result = stream.next() => {
+                                    let Some(result) = result else { break };
+                                    match result {
+                                        Ok(chunk) => {
+                                        consecutive_resyncs = 0;
+                                        let mut term = terminal.lock().unwrap();
+                                        let events = term.process_mirror(&chunk.data);
+                                        let mut content_changed = false;
+                                        // Rich-clipboard consent prompts run
+                                        // off-thread and must not hold the
+                                        // terminal lock (see
+                                        // handle_rich_clipboard_request).
+                                        let mut deferred_rich = Vec::new();
+                                        for event in events {
+                                            match event {
+                                                TerminalEvent::TitleChanged(_) => {
+                                                    post_message(hwnd, WM_APP_TITLE_CHANGED, source_id);
+                                                }
+                                                TerminalEvent::Bell => {
+                                                    post_message(hwnd, WM_APP_BELL, source_id);
+                                                }
+                                                TerminalEvent::DesktopNotification(notification) => {
+                                                    post_desktop_notification(
+                                                        hwnd,
+                                                        source_id,
+                                                        notification,
+                                                    );
+                                                }
+                                                TerminalEvent::DndCommand(command) => {
+                                                    post_dnd_command(hwnd, source_id, command);
+                                                }
+                                                TerminalEvent::RichClipboardRequest(op) => {
+                                                    deferred_rich.push(op);
+                                                }
+                                                TerminalEvent::ContentChanged => content_changed = true,
+                                                _ => {}
                                             }
-                                            TerminalEvent::Bell => {
-                                                post_message(hwnd, WM_APP_BELL, source_id);
-                                            }
-                                            TerminalEvent::DesktopNotification(notification) => {
-                                                post_desktop_notification(
-                                                    hwnd,
-                                                    source_id,
-                                                    notification,
-                                                );
-                                            }
-                                            TerminalEvent::DndCommand(command) => {
-                                                post_dnd_command(hwnd, source_id, command);
-                                            }
-                                            TerminalEvent::RichClipboardRequest(op) => {
-                                                deferred_rich.push(op);
-                                            }
-                                            TerminalEvent::ContentChanged => content_changed = true,
-                                            _ => {}
+                                        }
+                                        // Core clears the flag when it emits the
+                                        // Bell event above; this covers any path
+                                        // that set the flag without one,
+                                        // mirroring the GTK bell check.
+                                        if term.screen().bell {
+                                            term.screen_mut().bell = false;
+                                            post_message(hwnd, WM_APP_BELL, source_id);
+                                        }
+                                        drop(term);
+                                        for op in deferred_rich {
+                                            handle_rich_clipboard_request(&terminal, op);
+                                        }
+                                        if content_changed {
+                                            post_message(hwnd, WM_APP_PTY_DATA, source_id);
+                                        }
+                                        }
+                                        Err(e) if cterm_client::is_data_loss_status(&e) => {
+                                            log::warn!("Daemon output stream lagged ({e}); resyncing from snapshot");
+                                            lagged = true;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            log::error!("Daemon output stream error: {}", e);
+                                            return;
                                         }
                                     }
-                                    // Core clears the flag when it emits the
-                                    // Bell event above; this covers any path
-                                    // that set the flag without one,
-                                    // mirroring the GTK bell check.
-                                    if term.screen().bell {
-                                        term.screen_mut().bell = false;
-                                        post_message(hwnd, WM_APP_BELL, source_id);
-                                    }
-                                    drop(term);
-                                    for op in deferred_rich {
-                                        handle_rich_clipboard_request(&terminal, op);
-                                    }
-                                    if content_changed {
+                                }
+                                _ = sync_watchdog.tick() => {
+                                    if terminal.lock().unwrap().expire_synchronized_update() {
                                         post_message(hwnd, WM_APP_PTY_DATA, source_id);
                                     }
-                                    }
-                                    Err(e) => {
-                                        log::error!("Daemon output stream error: {}", e);
-                                        break;
-                                    }
-                                }
-                            }
-                            _ = sync_watchdog.tick() => {
-                                if terminal.lock().unwrap().expire_synchronized_update() {
-                                    post_message(hwnd, WM_APP_PTY_DATA, source_id);
                                 }
                             }
                         }
+                        lagged
                     }
+                    Err(e) if e.is_data_loss() => {
+                        log::warn!("Daemon output cursor evicted ({e}); resyncing from snapshot");
+                        true
+                    }
+                    Err(e) => {
+                        log::error!("Failed to start daemon output stream: {}", e);
+                        return;
+                    }
+                };
+                if !needs_resync {
+                    return;
                 }
-                Err(e) => {
-                    log::error!("Failed to start daemon output stream: {}", e);
+                consecutive_resyncs = consecutive_resyncs.saturating_add(1);
+                if consecutive_resyncs >= 2 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                match session.get_screen(true).await {
+                    Ok(screen) => {
+                        next_after_seq = Some(screen.output_sequence);
+                        {
+                            let mut term = terminal.lock().unwrap();
+                            cterm_app::daemon_session::apply_screen_snapshot(&mut term, &screen);
+                        }
+                        post_message(hwnd, WM_APP_TITLE_CHANGED, source_id);
+                        post_message(hwnd, WM_APP_PTY_DATA, source_id);
+                    }
+                    Err(e) => {
+                        log::error!("Failed to fetch snapshot for output resync: {}", e);
+                        return;
+                    }
                 }
             }
         } => {}

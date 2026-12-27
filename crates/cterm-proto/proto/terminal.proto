@@ -432,11 +432,16 @@ message Modifiers {
 
 message StreamOutputRequest {
   string session_id = 1;
+  // Optional cursor from GetScreenResponse.output_sequence; when set, replay
+  // retained chunks with sequence > after_sequence or fail with DATA_LOSS.
+  optional uint64 after_sequence = 2;
 }
 
 message OutputChunk {
   bytes data = 1;
   uint64 timestamp_ms = 2;
+  // Monotonic per-session sequence number of this chunk (1-based).
+  uint64 sequence = 3;
 }
 
 // ============================================================================
@@ -535,6 +540,8 @@ message GetScreenResponse {
   // Kitty multiple-cursor viewport overlays.
   repeated ExtraCursor extra_cursors = 10;
   ExtraCursorColors extra_cursor_colors = 11;
+  // Output chunk sequence number reflected in this snapshot (0 when unset).
+  uint64 output_sequence = 12;
 }
 
 message ExtraCursor {

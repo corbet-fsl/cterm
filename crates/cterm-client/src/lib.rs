@@ -19,7 +19,7 @@ pub use connection::{
 /// SSH session parameters (re-exported proto type) for [`CreateSessionOpts::ssh`].
 pub use cterm_proto::proto::SshParams;
 pub use daemon_events::{DaemonEventListener, DaemonEventTarget};
-pub use error::ClientError;
+pub use error::{is_data_loss_status, ClientError};
 pub use remote_manager::RemoteManager;
 pub use session::SessionHandle;
 pub use socket::{default_socket_path, pid_file_path};

@@ -573,26 +573,50 @@ impl TerminalService for TerminalServiceImpl {
             .get_session(&req.session_id)
             .map_err(Status::from)?;
 
+        let (replay, rx) = session
+            .subscribe_output_after(req.after_sequence)
+            .map_err(|missed| {
+                Status::data_loss(format!(
+                    "output cursor lagged by {missed} chunks for session {}; resync required",
+                    req.session_id
+                ))
+            })?;
+
         session.attach();
 
-        let rx = session.subscribe_output();
         let session_id = req.session_id.clone();
         let session_detach = session.clone();
-        let stream = BroadcastStream::new(rx).filter_map(move |result| match result {
-            Ok(data) => Some(Ok(OutputChunk {
+        // Tonic fixes the stream error type to its unboxed Status; this finite
+        // replay stream is infallible and never constructs that variant.
+        #[allow(clippy::result_large_err)]
+        let replay_stream = tokio_stream::iter(replay.into_iter().map(|data| {
+            Ok(OutputChunk {
                 data: data.data,
                 timestamp_ms: data.timestamp_ms,
-            })),
-            Err(BroadcastStreamRecvError::Lagged(count)) => {
+                sequence: data.seq,
+            })
+        }));
+        let live_stream = FailingBroadcastStream::new(
+            rx,
+            |data: crate::session::OutputData| {
+                Some(OutputChunk {
+                    data: data.data,
+                    timestamp_ms: data.timestamp_ms,
+                    sequence: data.seq,
+                })
+            },
+            move |count| {
                 log::warn!(
-                    "stream_output: client lagged, dropped {} messages for session {}. \
-                         Client terminal state may be stale until new output arrives.",
+                    "stream_output: client lagged, dropped {} messages for session {}; requiring resync",
                     count,
                     session_id,
                 );
-                None
-            }
-        });
+                Status::data_loss(format!(
+                    "output stream lagged by {count} chunks; resync from snapshot"
+                ))
+            },
+        );
+        let stream = replay_stream.chain(live_stream);
 
         // Wrap the stream to detach and check auto-shutdown when the client disconnects
         let stream = self.track_active_stream(stream, move || {
@@ -616,8 +640,7 @@ impl TerminalService for TerminalServiceImpl {
             .get_session(&req.session_id)
             .map_err(Status::from)?;
 
-        let response =
-            session.with_terminal(|term| screen_to_proto(term.screen(), req.include_scrollback));
+        let response = session.snapshot_screen(req.include_scrollback);
 
         Ok(Response::new(response))
     }
@@ -760,27 +783,66 @@ impl TerminalService for TerminalServiceImpl {
 
         let rx = session.subscribe_events();
         let session_id = req.session_id.clone();
-        let events = BroadcastStream::new(rx).filter_map(move |result| match result {
-            Ok(event) => event_to_proto(&event).map(Ok),
-            Err(BroadcastStreamRecvError::Lagged(count)) => {
+        let events = FailingBroadcastStream::new(
+            rx,
+            |event| event_to_proto(&event),
+            move |count| {
                 log::warn!(
-                    "stream_events: client lagged, dropped {} events for session {}",
+                    "stream_events: client lagged, dropped {} events for session {}; requiring resubscribe",
                     count,
                     session_id,
                 );
-                None
+                Status::data_loss(format!(
+                    "event stream lagged by {count} events; resubscribe required"
+                ))
+            },
+        );
+
+        let exit_rx = session.subscribe_exit();
+        let exit_stream = futures::stream::unfold((exit_rx, false), |(mut rx, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                let exit_code = *rx.borrow_and_update();
+                if let Some(exit_code) = exit_code {
+                    return Some((
+                        Ok(TerminalEvent {
+                            event: Some(terminal_event::Event::ProcessExited(
+                                ProcessExitedEvent { exit_code },
+                            )),
+                        }),
+                        (rx, true),
+                    ));
+                }
+                if rx.changed().await.is_err() {
+                    return None;
+                }
             }
         });
 
         // Merge in interactive SSH prompts (host key / password / passphrase),
         // which the client answers via RespondPrompt.
         let prompt_rx = session.subscribe_prompts();
-        let prompts = BroadcastStream::new(prompt_rx).filter_map(|result| match result {
-            Ok(prompt) => Some(Ok(TerminalEvent {
-                event: Some(terminal_event::Event::SessionPrompt(prompt)),
-            })),
-            Err(_) => None,
-        });
+        let prompt_session_id = req.session_id.clone();
+        let prompts = FailingBroadcastStream::new(
+            prompt_rx,
+            |prompt| {
+                Some(TerminalEvent {
+                    event: Some(terminal_event::Event::SessionPrompt(prompt)),
+                })
+            },
+            move |count| {
+                log::warn!(
+                    "stream_events: client lagged, dropped {} SSH prompts for session {}",
+                    count,
+                    prompt_session_id,
+                );
+                Status::data_loss(format!(
+                    "event stream lagged by {count} SSH prompts; resubscribe required"
+                ))
+            },
+        );
 
         // OSC 5113 consent is an authorization boundary, so late subscribers
         // first receive the bounded current set before live events. The state
@@ -795,21 +857,27 @@ impl TerminalService for TerminalServiceImpl {
                     event: Some(terminal_event::Event::TtyFileTransferApproval(approval)),
                 })
             }));
-        let tty_transfer_live =
-            BroadcastStream::new(tty_transfer_rx).filter_map(|result| match result {
-                Ok(approval) => Some(Ok(TerminalEvent {
+        let tty_transfer_live = FailingBroadcastStream::new(
+            tty_transfer_rx,
+            |approval| {
+                Some(TerminalEvent {
                     event: Some(terminal_event::Event::TtyFileTransferApproval(approval)),
-                })),
-                Err(BroadcastStreamRecvError::Lagged(count)) => {
-                    log::error!(
-                        "stream_events: unexpectedly lagged by {count} bounded OSC 5113 prompts"
-                    );
-                    None
-                }
-            });
+                })
+            },
+            |count| {
+                log::error!(
+                    "stream_events: unexpectedly lagged by {count} bounded OSC 5113 prompts"
+                );
+                Status::data_loss(format!(
+                    "event stream lagged by {count} OSC 5113 prompts; resubscribe required"
+                ))
+            },
+        );
         let tty_transfers = tty_transfer_snapshot.chain(tty_transfer_live);
 
-        let stream = events.merge(prompts).merge(tty_transfers);
+        let stream = StopOnErrStream::new(Box::pin(
+            events.merge(exit_stream).merge(prompts).merge(tty_transfers),
+        ));
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -961,7 +1029,7 @@ impl TerminalService for TerminalServiceImpl {
         };
 
         let initial_screen = if req.want_screen_snapshot {
-            Some(session.with_terminal(|term| screen_to_proto(term.screen(), true)))
+            Some(session.snapshot_screen(true))
         } else {
             None
         };
@@ -1012,7 +1080,7 @@ impl TerminalService for TerminalServiceImpl {
             .map_err(Status::from)?;
 
         let session_id = req.session_id.clone();
-        let rx = session.subscribe_events();
+        let rx = session.subscribe_screen_events();
         let session_ref = session.clone();
         let mut seq: u64 = 0;
         let incremental = req.incremental;
@@ -1170,6 +1238,7 @@ impl TerminalService for TerminalServiceImpl {
                                     images: cur_images,
                                     extra_cursors: cur_extra_cursors.cursors,
                                     extra_cursor_colors: cur_extra_cursors.colors,
+                                    output_sequence: 0,
                                 }),
                             };
                             return Some(Ok(ScreenUpdate {
@@ -1380,6 +1449,102 @@ impl TerminalService for TerminalServiceImpl {
     }
 }
 
+/// Wraps a `BroadcastStream` so that `BroadcastStreamRecvError::Lagged(count)`
+/// terminates the stream with a single `Err(Status)` instead of silently
+/// dropping messages and continuing with a corrupt stream.
+struct FailingBroadcastStream<T, U, FMap, FErr> {
+    inner: BroadcastStream<T>,
+    map_item: FMap,
+    map_lag: FErr,
+    failed: bool,
+    _marker: std::marker::PhantomData<fn() -> U>,
+}
+
+impl<T: 'static + Clone + Send, U, FMap, FErr> FailingBroadcastStream<T, U, FMap, FErr> {
+    fn new(rx: tokio::sync::broadcast::Receiver<T>, map_item: FMap, map_lag: FErr) -> Self {
+        Self {
+            inner: BroadcastStream::new(rx),
+            map_item,
+            map_lag,
+            failed: false,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T, U, FMap, FErr> Unpin for FailingBroadcastStream<T, U, FMap, FErr> {}
+
+impl<T, U, FMap, FErr> Stream for FailingBroadcastStream<T, U, FMap, FErr>
+where
+    T: Clone + Send + 'static,
+    FMap: FnMut(T) -> Option<U> + Send + 'static,
+    FErr: FnMut(u64) -> Status + Send + 'static,
+{
+    type Item = Result<U, Status>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(item))) => {
+                    if let Some(mapped) = (self.map_item)(item) {
+                        return Poll::Ready(Some(Ok(mapped)));
+                    }
+                }
+                Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(count)))) => {
+                    self.failed = true;
+                    return Poll::Ready(Some(Err((self.map_lag)(count))));
+                }
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// Wraps a merged stream so that after the first `Err(Status)` is yielded,
+/// subsequent polls return `None` instead of emitting items from peer streams.
+struct StopOnErrStream<S> {
+    inner: S,
+    stopped: bool,
+}
+
+impl<S> StopOnErrStream<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            stopped: false,
+        }
+    }
+}
+
+impl<S: Stream<Item = Result<T, Status>> + Unpin, T> Stream for StopOnErrStream<S> {
+    type Item = Result<T, Status>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if self.stopped {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Err(status))) => {
+                self.stopped = true;
+                Poll::Ready(Some(Err(status)))
+            }
+            other => other,
+        }
+    }
+}
+
 /// A stream wrapper that calls a callback when dropped (i.e. when the client disconnects).
 struct StreamNotify<T, F: FnOnce()> {
     inner: Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>,
@@ -1434,5 +1599,202 @@ fn gethostname() -> String {
     #[cfg(not(unix))]
     {
         "unknown".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionState;
+
+    fn test_service_with_session(id: &str) -> (TerminalServiceImpl, Arc<SessionState>) {
+        let manager = Arc::new(SessionManager::new());
+        let session = SessionState::new_ssh_connecting(
+            id.to_string(),
+            cterm_core::PtySize::default(),
+            100,
+        );
+        manager.insert_test_session(Arc::clone(&session));
+        let service = TerminalServiceImpl::new(manager, Arc::new(Notify::new()));
+        (service, session)
+    }
+
+    #[tokio::test]
+    async fn stream_output_returns_data_loss_and_stops_on_broadcast_lag() {
+        let (service, session) = test_service_with_session("lag-output");
+        let mut stream = service
+            .stream_output(Request::new(StreamOutputRequest {
+                session_id: "lag-output".to_string(),
+                after_sequence: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        for i in 0..1100 {
+            session
+                .process_output_with_timestamp(format!("chunk-{i}").into_bytes(), i)
+                .await;
+        }
+
+        let first = stream.next().await.expect("expected lag error");
+        let status = first.expect_err("expected DATA_LOSS on lag");
+        assert_eq!(status.code(), tonic::Code::DataLoss);
+        assert!(
+            stream.next().await.is_none(),
+            "stream must terminate after DATA_LOSS rather than yielding post-lag bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_session_cursor_replays_gap_and_detects_eviction() {
+        let (service, session) = test_service_with_session("cursor-replay");
+        session
+            .process_output_with_timestamp(b"before".to_vec(), 1)
+            .await;
+
+        let attached = service
+            .attach_session(Request::new(AttachSessionRequest {
+                session_id: "cursor-replay".to_string(),
+                cols: 0,
+                rows: 0,
+                want_screen_snapshot: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let cursor = attached
+            .initial_screen
+            .expect("expected initial screen")
+            .output_sequence;
+        assert_eq!(cursor, 1);
+
+        // Produce output between AttachSession and StreamOutput.
+        session
+            .process_output_with_timestamp(b"-gap1".to_vec(), 2)
+            .await;
+        session
+            .process_output_with_timestamp(b"-gap2".to_vec(), 3)
+            .await;
+
+        let mut stream = service
+            .stream_output(Request::new(StreamOutputRequest {
+                session_id: "cursor-replay".to_string(),
+                after_sequence: Some(cursor),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let gap1 = stream.next().await.unwrap().unwrap();
+        assert_eq!(gap1.sequence, 2);
+        assert_eq!(gap1.data, b"-gap1");
+
+        let gap2 = stream.next().await.unwrap().unwrap();
+        assert_eq!(gap2.sequence, 3);
+        assert_eq!(gap2.data, b"-gap2");
+
+        // Live chunk continues strictly after replay without gap or duplicate.
+        session
+            .process_output_with_timestamp(b"-live".to_vec(), 4)
+            .await;
+        let live = stream.next().await.unwrap().unwrap();
+        assert_eq!(live.sequence, 4);
+        assert_eq!(live.data, b"-live");
+
+        // Evict chunk 2 from the bounded retention buffer.
+        for i in 0..1100 {
+            session
+                .process_output_with_timestamp(format!("fill-{i}").into_bytes(), 10 + i)
+                .await;
+        }
+        let err = match service
+            .stream_output(Request::new(StreamOutputRequest {
+                session_id: "cursor-replay".to_string(),
+                after_sequence: Some(cursor),
+            }))
+            .await
+        {
+            Ok(_) => panic!("evicted cursor must fail with DATA_LOSS"),
+            Err(status) => status,
+        };
+        assert_eq!(err.code(), tonic::Code::DataLoss);
+    }
+
+    #[tokio::test]
+    async fn stream_events_delivers_process_exited_despite_content_changed_flood() {
+        let (service, session) = test_service_with_session("exit-isolated");
+        let mut stream = service
+            .stream_events(Request::new(StreamEventsRequest {
+                session_id: "exit-isolated".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        for _ in 0..600 {
+            session.broadcast_event(cterm_core::term::TerminalEvent::ContentChanged);
+        }
+        session.broadcast_event(cterm_core::term::TerminalEvent::ProcessExited(42));
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out waiting for ProcessExited")
+            .expect("stream closed before ProcessExited")
+            .expect("unexpected stream error");
+        match event.event {
+            Some(terminal_event::Event::ProcessExited(exited)) => {
+                assert_eq!(exited.exit_code, 42);
+            }
+            other => panic!("expected ProcessExited(42), got {other:?}"),
+        }
+
+        // Late subscriber also receives sticky ProcessExited immediately.
+        let mut late_stream = service
+            .stream_events(Request::new(StreamEventsRequest {
+                session_id: "exit-isolated".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let late_event =
+            tokio::time::timeout(std::time::Duration::from_secs(2), late_stream.next())
+                .await
+                .expect("timed out waiting for sticky ProcessExited")
+                .expect("late stream closed before ProcessExited")
+                .expect("unexpected late stream error");
+        match late_event.event {
+            Some(terminal_event::Event::ProcessExited(exited)) => {
+                assert_eq!(exited.exit_code, 42);
+            }
+            other => panic!("expected sticky ProcessExited(42), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_events_returns_data_loss_on_event_broadcast_lag() {
+        let (service, session) = test_service_with_session("lag-events");
+        let mut stream = service
+            .stream_events(Request::new(StreamEventsRequest {
+                session_id: "lag-events".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        for _ in 0..300 {
+            session.broadcast_event(cterm_core::term::TerminalEvent::Bell);
+        }
+
+        let status = stream
+            .next()
+            .await
+            .expect("expected DATA_LOSS error")
+            .expect_err("expected event lag to error");
+        assert_eq!(status.code(), tonic::Code::DataLoss);
+        assert!(
+            stream.next().await.is_none(),
+            "event stream must terminate after DATA_LOSS"
+        );
     }
 }

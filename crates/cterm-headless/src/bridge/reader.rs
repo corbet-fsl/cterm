@@ -1,6 +1,6 @@
 //! Async PTY reader task
 
-use crate::session::{OutputData, SessionState};
+use crate::session::SessionState;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,14 +55,9 @@ impl PtyReader {
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
 
-                    // Process the data through the terminal
-                    let events = session.process_output(&data).await;
-
-                    // Broadcast the raw output
-                    session.broadcast_output(OutputData {
-                        data: data.clone(),
-                        timestamp_ms,
-                    });
+                    // Process the data through the terminal and atomically
+                    // record + broadcast the raw output chunk under the lock.
+                    let events = session.process_output_with_timestamp(data, timestamp_ms).await;
 
                     // Broadcast events; set alerted state on bell
                     for event in &events {

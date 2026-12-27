@@ -38,6 +38,20 @@ pub enum ClientError {
     DaemonAuthenticationFailed,
 }
 
+/// Whether a gRPC stream status indicates `DATA_LOSS` (e.g. stream lag or
+/// evicted output cursor requiring a snapshot resync).
+pub fn is_data_loss_status(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::DataLoss
+}
+
+impl ClientError {
+    /// Whether this error is a gRPC `DATA_LOSS` status (e.g. stream lag or
+    /// evicted output cursor requiring a snapshot resync).
+    pub fn is_data_loss(&self) -> bool {
+        matches!(self, ClientError::Grpc(status) if is_data_loss_status(status))
+    }
+}
+
 impl From<tonic::Status> for ClientError {
     fn from(status: tonic::Status) -> Self {
         ClientError::Grpc(Box::new(status))
