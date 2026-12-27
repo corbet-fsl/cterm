@@ -556,6 +556,26 @@ mod unix {
                 libc::_exit(1);
             }
 
+            // Reset signal mask and dispositions to defaults so children do not
+            // inherit SIG_IGN (e.g. Rust's SIGPIPE or a compositor/daemon's SIGHUP).
+            let mut empty_set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty_set);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty_set, std::ptr::null_mut());
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGPIPE,
+                libc::SIGALRM,
+                libc::SIGTERM,
+                libc::SIGCHLD,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+
             // Close all other inherited file descriptors (PTY masters from other
             // tabs, watchdog socket, etc.) so the child starts clean
             let max_fd = libc::sysconf(libc::_SC_OPEN_MAX) as RawFd;
@@ -1902,5 +1922,30 @@ mod tests {
             "Output was: {}",
             output
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_pty_resets_signal_dispositions_unix() {
+        for (sig_name, expected_sig) in [("HUP", libc::SIGHUP), ("PIPE", libc::SIGPIPE)] {
+            let config = PtyConfig {
+                size: PtySize {
+                    rows: 24,
+                    cols: 80,
+                    ..Default::default()
+                },
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), format!("kill -{sig_name} $$")],
+                ..Default::default()
+            };
+
+            let mut pty = Pty::new(&config).expect("Failed to create PTY");
+            let status = wait_with_timeout(&mut pty, 5000).expect("Child did not exit in time");
+            assert_eq!(
+                status,
+                128 + expected_sig,
+                "Expected SIG{sig_name} termination"
+            );
+        }
     }
 }
