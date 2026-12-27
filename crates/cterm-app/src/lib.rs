@@ -33,9 +33,10 @@ pub mod transfer_cli;
 pub mod upgrade;
 
 pub use config::{
-    background_sync, load_config, load_sticky_tabs, load_tool_shortcuts, save_config,
-    save_config_with_sync, save_sticky_tabs, save_tool_shortcuts, set_config_dir_override, Config,
-    NotificationConfig, ToolShortcutEntry, TransferConfig, TransferConsentMode,
+    background_sync, load_config, load_config_from_path, load_sticky_tabs, load_tool_shortcuts,
+    save_config, save_config_with_sync, save_sticky_tabs, save_tool_shortcuts,
+    set_config_dir_override, Config, NotificationConfig, ToolShortcutEntry, TransferConfig,
+    TransferConsentMode,
 };
 pub use daemon_reconnect::{
     check_daemon_sessions, reconnect_all_sessions, ReconnectCheck, ReconnectedSession,
@@ -84,5 +85,8 @@ pub use transfer_bypass::{
 pub use upgrade::{execute_upgrade, receive_upgrade, UpgradeError};
 pub use upgrade::{UpdateError, UpdateInfo, Updater, UpgradeState};
 
-pub use config::resolve_theme;
+pub use config::{
+    load_custom_themes_from_dir, resolve_theme, resolve_theme_in_dir, resolve_theme_with_errors,
+    themes_dir, ThemeLoadError,
+};
 pub use quick_open::{template_type_indicator, QuickOpenMatcher, TemplateMatch};

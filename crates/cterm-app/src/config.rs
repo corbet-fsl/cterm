@@ -9,7 +9,8 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use cterm_ui::theme::{FontConfig, Theme};
+use cterm_core::color::{ColorPalette, Rgb};
+use cterm_ui::theme::{CursorTheme, FontConfig, Theme, UiColors};
 
 static CONFIG_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -1237,15 +1238,340 @@ pub fn sticky_tabs_path() -> Option<PathBuf> {
     config_dir().map(|p| p.join("sticky_tabs.toml"))
 }
 
-/// Load configuration from file
-pub fn load_config() -> Result<Config, ConfigError> {
-    let path = config_path().ok_or(ConfigError::NoConfigDir)?;
+/// Get the custom themes directory path
+pub fn themes_dir() -> Option<PathBuf> {
+    config_dir().map(|p| p.join("themes"))
+}
 
+/// Error encountered while reading or parsing a custom theme file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeLoadError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for ThemeLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+impl std::error::Error for ThemeLoadError {}
+
+#[derive(Debug, Clone, Copy)]
+struct TomlRgb(Rgb);
+
+impl<'de> Deserialize<'de> for TomlRgb {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TomlRgbVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TomlRgbVisitor {
+            type Value = TomlRgb;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a hex color string like \"#1a1b26\" or an { r, g, b } table")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Rgb::from_hex(value)
+                    .map(TomlRgb)
+                    .ok_or_else(|| E::custom(format!("invalid hex color '{value}'")))
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut r: Option<u8> = None;
+                let mut g: Option<u8> = None;
+                let mut b: Option<u8> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "r" => {
+                            if r.is_some() {
+                                return Err(serde::de::Error::duplicate_field("r"));
+                            }
+                            r = Some(map.next_value()?);
+                        }
+                        "g" => {
+                            if g.is_some() {
+                                return Err(serde::de::Error::duplicate_field("g"));
+                            }
+                            g = Some(map.next_value()?);
+                        }
+                        "b" => {
+                            if b.is_some() {
+                                return Err(serde::de::Error::duplicate_field("b"));
+                            }
+                            b = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(other, &["r", "g", "b"]));
+                        }
+                    }
+                }
+
+                let r = r.ok_or_else(|| serde::de::Error::missing_field("r"))?;
+                let g = g.ok_or_else(|| serde::de::Error::missing_field("g"))?;
+                let b = b.ok_or_else(|| serde::de::Error::missing_field("b"))?;
+                Ok(TomlRgb(Rgb::new(r, g, b)))
+            }
+        }
+
+        deserializer.deserialize_any(TomlRgbVisitor)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawThemeColors {
+    ansi: Option<Vec<TomlRgb>>,
+    black: Option<TomlRgb>,
+    red: Option<TomlRgb>,
+    green: Option<TomlRgb>,
+    yellow: Option<TomlRgb>,
+    blue: Option<TomlRgb>,
+    magenta: Option<TomlRgb>,
+    cyan: Option<TomlRgb>,
+    white: Option<TomlRgb>,
+    bright_black: Option<TomlRgb>,
+    bright_red: Option<TomlRgb>,
+    bright_green: Option<TomlRgb>,
+    bright_yellow: Option<TomlRgb>,
+    bright_blue: Option<TomlRgb>,
+    bright_magenta: Option<TomlRgb>,
+    bright_cyan: Option<TomlRgb>,
+    bright_white: Option<TomlRgb>,
+    foreground: Option<TomlRgb>,
+    background: Option<TomlRgb>,
+    cursor: Option<TomlRgb>,
+    selection: Option<TomlRgb>,
+    selection_background: Option<TomlRgb>,
+    #[allow(dead_code)]
+    selection_foreground: Option<TomlRgb>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawUiColors {
+    tab_bar_background: Option<TomlRgb>,
+    tab_active_background: Option<TomlRgb>,
+    tab_inactive_background: Option<TomlRgb>,
+    tab_active_text: Option<TomlRgb>,
+    tab_inactive_text: Option<TomlRgb>,
+    border: Option<TomlRgb>,
+    scrollbar: Option<TomlRgb>,
+    scrollbar_hover: Option<TomlRgb>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawCursorTheme {
+    color: Option<TomlRgb>,
+    text_color: Option<TomlRgb>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawThemeFile {
+    name: Option<String>,
+    author: Option<String>,
+    colors: RawThemeColors,
+    ui: RawUiColors,
+    cursor: RawCursorTheme,
+}
+
+fn parse_theme_toml(content: &str, fallback_name: &str) -> Result<Theme, String> {
+    let raw: RawThemeFile = toml::from_str(content).map_err(|e| e.to_string())?;
+
+    let mut colors = ColorPalette::default_dark();
+    if let Some(ansi) = raw.colors.ansi {
+        if ansi.len() != 16 {
+            return Err(format!(
+                "colors.ansi must contain exactly 16 colors, found {}",
+                ansi.len()
+            ));
+        }
+        for (i, c) in ansi.into_iter().enumerate() {
+            colors.ansi[i] = c.0;
+        }
+    }
+
+    let named_ansi = [
+        raw.colors.black,
+        raw.colors.red,
+        raw.colors.green,
+        raw.colors.yellow,
+        raw.colors.blue,
+        raw.colors.magenta,
+        raw.colors.cyan,
+        raw.colors.white,
+        raw.colors.bright_black,
+        raw.colors.bright_red,
+        raw.colors.bright_green,
+        raw.colors.bright_yellow,
+        raw.colors.bright_blue,
+        raw.colors.bright_magenta,
+        raw.colors.bright_cyan,
+        raw.colors.bright_white,
+    ];
+    for (i, entry) in named_ansi.into_iter().enumerate() {
+        if let Some(c) = entry {
+            colors.ansi[i] = c.0;
+        }
+    }
+
+    if let Some(fg) = raw.colors.foreground {
+        colors.foreground = fg.0;
+    }
+    if let Some(bg) = raw.colors.background {
+        colors.background = bg.0;
+    }
+    if let Some(cursor) = raw.colors.cursor {
+        colors.cursor = cursor.0;
+    }
+    if let Some(sel) = raw.colors.selection_background.or(raw.colors.selection) {
+        colors.selection = sel.0;
+    }
+
+    let bg = colors.background;
+    let luma = u32::from(bg.r) * 299 + u32::from(bg.g) * 587 + u32::from(bg.b) * 114;
+    let mut ui = if luma >= 128_000 {
+        UiColors::light()
+    } else {
+        UiColors::dark()
+    };
+    if let Some(c) = raw.ui.tab_bar_background {
+        ui.tab_bar_background = c.0;
+    }
+    if let Some(c) = raw.ui.tab_active_background {
+        ui.tab_active_background = c.0;
+    }
+    if let Some(c) = raw.ui.tab_inactive_background {
+        ui.tab_inactive_background = c.0;
+    }
+    if let Some(c) = raw.ui.tab_active_text {
+        ui.tab_active_text = c.0;
+    }
+    if let Some(c) = raw.ui.tab_inactive_text {
+        ui.tab_inactive_text = c.0;
+    }
+    if let Some(c) = raw.ui.border {
+        ui.border = c.0;
+    }
+    if let Some(c) = raw.ui.scrollbar {
+        ui.scrollbar = c.0;
+    }
+    if let Some(c) = raw.ui.scrollbar_hover {
+        ui.scrollbar_hover = c.0;
+    }
+
+    let cursor = CursorTheme {
+        color: raw.cursor.color.map(|c| c.0).unwrap_or(colors.cursor),
+        text_color: raw
+            .cursor
+            .text_color
+            .map(|c| c.0)
+            .unwrap_or(colors.background),
+    };
+
+    let name = raw
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.to_string());
+
+    Ok(Theme {
+        name,
+        author: raw.author,
+        colors,
+        ui,
+        cursor,
+    })
+}
+
+/// Load all custom `*.toml` themes from the given directory.
+///
+/// Missing directories are treated as empty (no errors). Files that fail to
+/// read or parse are recorded in the returned error list rather than failing
+/// the entire directory scan.
+pub fn load_custom_themes_from_dir(dir: &Path) -> (Vec<(String, Theme)>, Vec<ThemeLoadError>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
+        Err(e) => {
+            return (
+                Vec::new(),
+                vec![ThemeLoadError {
+                    path: dir.to_path_buf(),
+                    message: format!("failed to read themes directory: {e}"),
+                }],
+            );
+        }
+    };
+
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+                {
+                    paths.push(path);
+                }
+            }
+            Err(e) => errors.push(ThemeLoadError {
+                path: dir.to_path_buf(),
+                message: format!("failed to read directory entry: {e}"),
+            }),
+        }
+    }
+    paths.sort();
+
+    let mut themes = Vec::new();
+    for path in paths {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom")
+            .to_string();
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) => {
+                errors.push(ThemeLoadError {
+                    path,
+                    message: format!("failed to read theme file: {e}"),
+                });
+                continue;
+            }
+        };
+        match parse_theme_toml(&content, &stem) {
+            Ok(theme) => themes.push((stem, theme)),
+            Err(message) => errors.push(ThemeLoadError { path, message }),
+        }
+    }
+
+    (themes, errors)
+}
+
+/// Load configuration from a specific file path.
+pub fn load_config_from_path(path: &Path) -> Result<Config, ConfigError> {
     if !path.exists() {
         return Ok(Config::default());
     }
 
-    let content = std::fs::read_to_string(&path)?;
+    let content = std::fs::read_to_string(path)?;
     let mut config: Config = toml::from_str(&content)?;
 
     // Expand ~ and $VAR in path fields
@@ -1256,25 +1582,48 @@ pub fn load_config() -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-/// Resolve the theme from configuration.
+/// Load configuration from file
+pub fn load_config() -> Result<Config, ConfigError> {
+    let path = config_path().ok_or(ConfigError::NoConfigDir)?;
+    load_config_from_path(&path)
+}
+
+/// Resolve the theme from configuration using a specific custom themes directory.
 ///
-/// Handles both short IDs (`"dark"`) and display names (`"Default Dark"`)
-/// for backwards compatibility with different config formats.
-pub fn resolve_theme(config: &Config) -> Theme {
-    use cterm_ui::theme::Theme;
+/// Parse or I/O errors in `themes/*.toml` are always collected and returned
+/// alongside the resolved theme.
+pub fn resolve_theme_in_dir(
+    config: &Config,
+    themes_dir: Option<&Path>,
+) -> (Theme, Vec<ThemeLoadError>) {
+    let (custom_themes, errors) = match themes_dir {
+        Some(dir) => load_custom_themes_from_dir(dir),
+        None => (Vec::new(), Vec::new()),
+    };
 
     if let Some(ref custom) = config.appearance.custom_theme {
-        return custom.clone();
+        return (custom.clone(), errors);
     }
 
-    let theme_id = &config.appearance.theme;
+    let theme_id = config.appearance.theme.trim();
+
+    if let Some((_, theme)) = custom_themes.iter().find(|(_, t)| t.name == theme_id) {
+        return (theme.clone(), errors);
+    }
+
+    if let Some((_, theme)) = custom_themes.iter().find(|(stem, t)| {
+        t.name.eq_ignore_ascii_case(theme_id) || stem.eq_ignore_ascii_case(theme_id)
+    }) {
+        return (theme.clone(), errors);
+    }
+
     let themes = Theme::builtin_themes();
-    themes
+    let resolved = themes
         .into_iter()
         .find(|t| {
-            t.name == *theme_id
+            t.name == theme_id
                 || matches!(
-                    (t.name.as_str(), theme_id.as_str()),
+                    (t.name.as_str(), theme_id),
                     ("Default Dark", "dark")
                         | ("Default Light", "light")
                         | ("Tokyo Night", "tokyo_night")
@@ -1283,7 +1632,27 @@ pub fn resolve_theme(config: &Config) -> Theme {
                         | ("Nord", "nord")
                 )
         })
-        .unwrap_or_else(Theme::dark)
+        .unwrap_or_else(Theme::dark);
+
+    (resolved, errors)
+}
+
+/// Resolve the theme from configuration, returning any custom theme load errors.
+pub fn resolve_theme_with_errors(config: &Config) -> (Theme, Vec<ThemeLoadError>) {
+    resolve_theme_in_dir(config, themes_dir().as_deref())
+}
+
+/// Resolve the theme from configuration.
+///
+/// Checks custom themes in `themes/*.toml` first, then built-in themes.
+/// Handles both short IDs (`"dark"`) and display names (`"Default Dark"`)
+/// for backwards compatibility with different config formats.
+pub fn resolve_theme(config: &Config) -> Theme {
+    let (theme, errors) = resolve_theme_with_errors(config);
+    for err in errors {
+        log::warn!("Failed to load custom theme: {err}");
+    }
+    theme
 }
 
 /// Save configuration to file
@@ -2082,5 +2451,117 @@ size = 13
         assert!(parsed.appearance.font.ligatures);
         assert_eq!(parsed.appearance.font.line_height, 1.0);
         assert_eq!(parsed.appearance.font.letter_spacing, 0.0);
+    }
+
+    #[test]
+    fn test_custom_theme_hex_format_resolves_by_name_and_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let theme_path = dir.path().join("my-ocean.toml");
+        std::fs::write(
+            &theme_path,
+            r##"
+name = "My Ocean"
+
+[colors]
+black = "#010203"
+red = "#cc0000"
+green = "#00cc00"
+yellow = "#cccc00"
+blue = "#0000cc"
+magenta = "#cc00cc"
+cyan = "#00cccc"
+white = "#cccccc"
+bright_black = "#555555"
+bright_red = "#ff0000"
+bright_green = "#00ff00"
+bright_yellow = "#ffff00"
+bright_blue = "#0000ff"
+bright_magenta = "#ff00ff"
+bright_cyan = "#00ffff"
+bright_white = "#ffffff"
+background = "#102030"
+foreground = "#d0e0f0"
+cursor = "#f0e0d0"
+selection_background = "#334455"
+selection_foreground = "#ffffff"
+"##,
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.appearance.theme = "My Ocean".into();
+        let (theme, errors) = resolve_theme_in_dir(&config, Some(dir.path()));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(theme.name, "My Ocean");
+        assert_eq!(theme.colors.background, Rgb::new(0x10, 0x20, 0x30));
+        assert_eq!(theme.colors.foreground, Rgb::new(0xd0, 0xe0, 0xf0));
+        assert_eq!(theme.colors.cursor, Rgb::new(0xf0, 0xe0, 0xd0));
+        assert_eq!(theme.colors.selection, Rgb::new(0x33, 0x44, 0x55));
+        assert_eq!(theme.colors.ansi[0], Rgb::new(0x01, 0x02, 0x03));
+        assert_eq!(theme.colors.ansi[15], Rgb::new(0xff, 0xff, 0xff));
+        assert_eq!(theme.cursor.color, Rgb::new(0xf0, 0xe0, 0xd0));
+        assert_eq!(theme.cursor.text_color, Rgb::new(0x10, 0x20, 0x30));
+
+        // Match by file stem (case-insensitive)
+        config.appearance.theme = "MY-OCEAN".into();
+        let (by_stem, errors) = resolve_theme_in_dir(&config, Some(dir.path()));
+        assert!(errors.is_empty());
+        assert_eq!(by_stem.name, "My Ocean");
+    }
+
+    #[test]
+    fn test_custom_theme_rgb_table_format_parses_repo_example() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_theme =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/themes/tokyo_night.toml");
+        let content = std::fs::read_to_string(repo_theme).unwrap();
+        std::fs::write(dir.path().join("custom_tokyo.toml"), content).unwrap();
+
+        let mut config = Config::default();
+        config.appearance.theme = "custom_tokyo".into();
+        let (theme, errors) = resolve_theme_in_dir(&config, Some(dir.path()));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(theme.name, "Tokyo Night");
+        assert_eq!(theme.author.as_deref(), Some("folke"));
+        assert_eq!(theme.colors.background, Rgb::new(26, 27, 38));
+        assert_eq!(theme.colors.ansi[0], Rgb::new(21, 22, 30));
+        assert_eq!(theme.colors.ansi[15], Rgb::new(192, 202, 245));
+        assert_eq!(theme.colors.selection, Rgb::new(40, 59, 97));
+        assert_eq!(theme.ui.border, Rgb::new(40, 40, 64));
+        assert_eq!(theme.cursor.text_color, Rgb::new(26, 27, 38));
+    }
+
+    #[test]
+    fn test_custom_theme_errors_are_reported_and_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_syntax = dir.path().join("a_syntax.toml");
+        let bad_hex = dir.path().join("b_hex.toml");
+        let bad_ansi = dir.path().join("c_ansi.toml");
+
+        std::fs::write(&bad_syntax, "name = [unclosed").unwrap();
+        std::fs::write(&bad_hex, "[colors]\nbackground = \"#zzzzzz\"\n").unwrap();
+        std::fs::write(&bad_ansi, "[colors]\nansi = [{ r = 0, g = 0, b = 0 }]\n").unwrap();
+
+        let mut config = Config::default();
+        config.appearance.theme = "nord".into();
+        let (theme, errors) = resolve_theme_in_dir(&config, Some(dir.path()));
+        assert_eq!(theme.name, "Nord");
+        assert_eq!(errors.len(), 3, "expected 3 errors, got: {errors:?}");
+        assert_eq!(errors[0].path, bad_syntax);
+        assert_eq!(errors[1].path, bad_hex);
+        assert!(errors[1].message.contains("invalid hex color"));
+        assert_eq!(errors[2].path, bad_ansi);
+        assert!(errors[2].message.contains("16 colors"));
+    }
+
+    #[test]
+    fn test_missing_themes_dir_produces_no_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let mut config = Config::default();
+        config.appearance.theme = "dracula".into();
+        let (theme, errors) = resolve_theme_in_dir(&config, Some(&missing));
+        assert!(errors.is_empty());
+        assert_eq!(theme.name, "Dracula");
     }
 }
