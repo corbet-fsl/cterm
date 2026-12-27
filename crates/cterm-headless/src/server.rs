@@ -190,15 +190,16 @@ pub async fn run_server(
     {
         let sm = session_manager.clone();
         let shutdown = Arc::clone(&shutdown_notify);
+        let active_streams = service.active_streams();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 interval.tick().await;
                 let cleaned = sm.cleanup_dead_sessions();
                 // If dead sessions were cleaned and none remain, check for auto-shutdown.
-                // The stream drop callback handles the connected-client check;
-                // this handles the case where sessions exited but no streams were active.
-                if cleaned > 0 && sm.session_count() == 0 && sm.had_sessions() {
+                // Only shut down when no output, screen-update, or daemon-event streams
+                // are active; otherwise the stream drop callback handles shutdown later.
+                if should_auto_shutdown(cleaned, &sm, &active_streams) {
                     log::info!("All sessions exited, shutting down daemon");
                     shutdown.notify_one();
                     break;
@@ -225,6 +226,17 @@ pub async fn run_server(
     let _ = std::fs::remove_file(&pid_path);
 
     result
+}
+
+fn should_auto_shutdown(
+    cleaned: usize,
+    session_manager: &SessionManager,
+    active_streams: &std::sync::atomic::AtomicU32,
+) -> bool {
+    cleaned > 0
+        && session_manager.session_count() == 0
+        && session_manager.had_sessions()
+        && active_streams.load(std::sync::atomic::Ordering::Relaxed) == 0
 }
 
 /// Run the server on a TCP socket
@@ -721,5 +733,38 @@ mod tests {
         run_server(config, None).await.unwrap_err();
         assert!(!parent.exists());
         assert!(!socket_path.with_extension("pid").exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_does_not_shutdown_while_daemon_event_stream_is_active() {
+        use crate::proto::terminal_service_server::TerminalService;
+        use crate::proto::StreamDaemonEventsRequest;
+
+        let sm = Arc::new(SessionManager::new());
+        let shutdown_notify = Arc::new(Notify::new());
+        let service = TerminalServiceImpl::new(Arc::clone(&sm), Arc::clone(&shutdown_notify));
+        let active_streams = service.active_streams();
+
+        let session = sm
+            .create_ssh_session(80, 24, cterm_core::SshConfig::default())
+            .unwrap();
+        let stream = service
+            .stream_daemon_events(tonic::Request::new(StreamDaemonEventsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(active_streams.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        sm.destroy_session(&session.id, None).await.unwrap();
+        assert!(sm.had_sessions());
+        assert_eq!(sm.session_count(), 0);
+        assert!(!should_auto_shutdown(1, &sm, &active_streams));
+
+        drop(stream);
+        assert_eq!(active_streams.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(should_auto_shutdown(1, &sm, &active_streams));
+        tokio::time::timeout(std::time::Duration::from_secs(1), shutdown_notify.notified())
+            .await
+            .expect("dropping the last active stream should trigger auto-shutdown");
     }
 }

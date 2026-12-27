@@ -32,6 +32,8 @@ is omitted for readability.
 - GTK: terminal bell events (`\x07`) no longer deadlock the main thread by
   re-locking the non-reentrant terminal mutex inside `setup_daemon_reader`;
   bell and title callbacks are now deferred until after the lock is released.
+- `ctermd` periodic dead-session cleanup no longer shuts down the daemon while
+  clients still hold active output, screen-update, or daemon-event streams.
 - Find no longer crashes on a query starting with a non-ASCII character,
   regular expressions matching nothing (`x*`) no longer count empty
   matches, highlights stay on their text when a full scrollback drops old

@@ -62,6 +62,35 @@ impl TerminalServiceImpl {
         }
     }
 
+    /// Shared count of active client streams (`stream_output`,
+    /// `stream_screen_updates`, and `stream_daemon_events`).
+    pub fn active_streams(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.active_streams)
+    }
+
+    fn track_active_stream<T, S>(
+        &self,
+        stream: S,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> StreamNotify<T, impl FnOnce() + Send + 'static>
+    where
+        T: 'static,
+        S: Stream<Item = Result<T, Status>> + Send + 'static,
+    {
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
+        let active_streams = Arc::clone(&self.active_streams);
+        let session_manager = Arc::clone(&self.session_manager);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        StreamNotify::new(stream, move || {
+            on_drop();
+            let prev = active_streams.fetch_sub(1, Ordering::Relaxed);
+            if prev == 1 && session_manager.session_count() == 0 && session_manager.had_sessions() {
+                log::info!("No sessions and no connected clients, shutting down daemon");
+                shutdown_notify.notify_one();
+            }
+        })
+    }
+
     /// Set daemon endpoint details needed for handshakes and relaunch.
     pub fn set_server_config(
         &mut self,
@@ -545,14 +574,10 @@ impl TerminalService for TerminalServiceImpl {
             .map_err(Status::from)?;
 
         session.attach();
-        self.active_streams.fetch_add(1, Ordering::Relaxed);
 
         let rx = session.subscribe_output();
         let session_id = req.session_id.clone();
         let session_detach = session.clone();
-        let active_streams = Arc::clone(&self.active_streams);
-        let session_manager = Arc::clone(&self.session_manager);
-        let shutdown_notify = Arc::clone(&self.shutdown_notify);
         let stream = BroadcastStream::new(rx).filter_map(move |result| match result {
             Ok(data) => Some(Ok(OutputChunk {
                 data: data.data,
@@ -570,13 +595,8 @@ impl TerminalService for TerminalServiceImpl {
         });
 
         // Wrap the stream to detach and check auto-shutdown when the client disconnects
-        let stream = StreamNotify::new(stream, move || {
+        let stream = self.track_active_stream(stream, move || {
             session_detach.detach();
-            let prev = active_streams.fetch_sub(1, Ordering::Relaxed);
-            if prev == 1 && session_manager.session_count() == 0 && session_manager.had_sessions() {
-                log::info!("No sessions and no connected clients, shutting down daemon");
-                shutdown_notify.notify_one();
-            }
         });
 
         Ok(Response::new(Box::pin(stream)))
@@ -815,6 +835,7 @@ impl TerminalService for TerminalServiceImpl {
                 ))
             }
         });
+        let stream = self.track_active_stream(stream, || {});
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -1226,6 +1247,7 @@ impl TerminalService for TerminalServiceImpl {
             }
         });
 
+        let stream = self.track_active_stream(stream, || {});
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -1359,15 +1381,15 @@ impl TerminalService for TerminalServiceImpl {
 }
 
 /// A stream wrapper that calls a callback when dropped (i.e. when the client disconnects).
-struct StreamNotify<F: FnOnce()> {
-    inner: Pin<Box<dyn Stream<Item = Result<OutputChunk, Status>> + Send>>,
+struct StreamNotify<T, F: FnOnce()> {
+    inner: Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>,
     on_drop: Option<F>,
 }
 
-impl<F: FnOnce()> StreamNotify<F> {
+impl<T, F: FnOnce()> StreamNotify<T, F> {
     fn new<S>(inner: S, on_drop: F) -> Self
     where
-        S: Stream<Item = Result<OutputChunk, Status>> + Send + 'static,
+        S: Stream<Item = Result<T, Status>> + Send + 'static,
     {
         Self {
             inner: Box::pin(inner),
@@ -1376,7 +1398,7 @@ impl<F: FnOnce()> StreamNotify<F> {
     }
 }
 
-impl<F: FnOnce()> Drop for StreamNotify<F> {
+impl<T, F: FnOnce()> Drop for StreamNotify<T, F> {
     fn drop(&mut self) {
         if let Some(f) = self.on_drop.take() {
             f();
@@ -1385,10 +1407,10 @@ impl<F: FnOnce()> Drop for StreamNotify<F> {
 }
 
 // SAFETY: Both fields are Unpin — Pin<Box<...>> is always Unpin, and Option<F> is Unpin.
-impl<F: FnOnce()> Unpin for StreamNotify<F> {}
+impl<T, F: FnOnce()> Unpin for StreamNotify<T, F> {}
 
-impl<F: FnOnce()> Stream for StreamNotify<F> {
-    type Item = Result<OutputChunk, Status>;
+impl<T, F: FnOnce()> Stream for StreamNotify<T, F> {
+    type Item = Result<T, Status>;
 
     fn poll_next(
         mut self: Pin<&mut Self>,
