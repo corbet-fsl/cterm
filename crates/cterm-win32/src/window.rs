@@ -706,7 +706,10 @@ fn action_restricted_in_managed_mode(action: &Action) -> bool {
         | Action::FindText
         | Action::FindNext
         | Action::FindPrevious
-        | Action::ResetTerminal => false,
+        | Action::ResetTerminal
+        | Action::HintsOpen
+        | Action::HintsCopy
+        | Action::HintsPaste => false,
     }
 }
 
@@ -3538,6 +3541,9 @@ impl WindowState {
             Action::ResetTerminal => self.reset_terminal(),
             Action::OpenPreferences => self.show_preferences(),
             Action::QuickOpenTemplate => self.show_quick_open(),
+            Action::HintsOpen | Action::HintsCopy | Action::HintsPaste => {
+                log::debug!("Keyboard hints are not yet wired on Win32");
+            }
         }
     }
 

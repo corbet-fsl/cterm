@@ -212,6 +212,8 @@ mode keeps the complete plugin surface disabled.
 | Copy as HTML | Cmd+Shift+C | — |
 | Paste | Cmd+V | Ctrl+Shift+V |
 | Find | Cmd+F | Ctrl+Shift+F |
+| Open a URL or path by label | — | Ctrl+Shift+H |
+| Copy / paste a URL or path by label | — | Ctrl+Shift+J / Ctrl+Shift+K |
 | Zoom In | Cmd++ | Ctrl++ |
 | Zoom Out | Cmd+- | Ctrl+- |
 | Reset Zoom | Cmd+0 | Ctrl+0 |

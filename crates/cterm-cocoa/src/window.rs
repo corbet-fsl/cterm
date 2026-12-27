@@ -715,6 +715,9 @@ impl CtermWindow {
             Action::BroadcastInput => {
                 log::debug!("Broadcast input is not yet wired on Cocoa");
             }
+            Action::HintsOpen | Action::HintsCopy | Action::HintsPaste => {
+                log::debug!("Keyboard hints are not yet wired on Cocoa");
+            }
         }
     }
 

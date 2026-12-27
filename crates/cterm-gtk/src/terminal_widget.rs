@@ -1,5 +1,7 @@
 //! Terminal rendering widget using Cairo
 
+use crate::hint_mode::{self, HintMode};
+use cterm_core::hints::{paste_bytes, HintAction, HintMatch, HintSession, HintStep};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -119,6 +121,8 @@ pub struct TerminalWidget {
     background_override: Rc<RefCell<Option<cterm_core::color::Rgb>>>,
     /// Input method preedit (composition) state
     preedit: Rc<RefCell<PreeditState>>,
+    /// Keyboard hints over this pane (see `crate::hint_mode`).
+    hints: HintMode,
     on_exit: EventCallback,
     on_bell: EventCallback,
     on_title_change: TitleCallback,
@@ -300,6 +304,80 @@ impl TerminalWidget {
             .lock()
             .foreground_cwd()
             .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    /// Label the URLs and paths shown in this pane, to apply `action` to the
+    /// one whose label is typed next.
+    pub(crate) fn start_hints(&self, action: HintAction) {
+        self.drawing_area.grab_focus();
+        self.hints.reset_input_method();
+        self.hints.start(self.terminal.lock().screen(), action);
+        self.drawing_area.queue_draw();
+    }
+
+    pub(crate) fn hints_active(&self) -> bool {
+        self.hints.is_active()
+    }
+
+    pub(crate) fn reset_hints(&self) {
+        let was_active = self.hints.is_active();
+        self.hints.reset();
+        if was_active {
+            self.drawing_area.queue_draw();
+        }
+    }
+
+    /// Whether hint mode took this key and it has not been released since.
+    pub(crate) fn hint_key_is_held(&self, keycode: u32) -> bool {
+        self.hints.is_held(keycode)
+    }
+
+    pub(crate) fn hold_hint_key(&self, keycode: u32) {
+        self.hints.hold(keycode);
+    }
+
+    pub(crate) fn release_hint_key(&self, keycode: u32) {
+        self.hints.release(keycode);
+    }
+
+    /// A key press while hint mode is on. It is never sent to the program.
+    pub(crate) fn hint_key_pressed(
+        &self,
+        keyval: gdk::Key,
+        keycode: u32,
+        state: gdk::ModifierType,
+    ) {
+        let Some((key, action_override)) = hint_mode::hint_key(keyval, state) else {
+            return;
+        };
+        self.hints.hold(keycode);
+        if let HintStep::Select(hint, action) = self.hints.press(key, action_override) {
+            self.apply_hint(&hint, action);
+        }
+        self.drawing_area.queue_draw();
+    }
+
+    fn apply_hint(&self, hint: &HintMatch, action: HintAction) {
+        // A label that was no longer drawn must not act.
+        if !hint.is_among(&hint_mode::shown_hints(self.terminal.lock().screen())) {
+            return;
+        }
+        match action {
+            HintAction::Open => hint_mode::open_hint(hint),
+            HintAction::Copy => {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&hint.text);
+                }
+            }
+            HintAction::Paste => {
+                let mut term = self.terminal.lock();
+                term.scroll_viewport_to_bottom();
+                let bytes = paste_bytes(&hint.text, term.screen().modes.bracketed_paste);
+                if let Err(e) = term.write(&bytes) {
+                    log::error!("Failed to paste the hint: {e}");
+                }
+            }
+        }
     }
 
     /// Write a string to the terminal (for paste operations)
@@ -846,6 +924,7 @@ impl TerminalWidget {
         let cell_dims = Rc::clone(&self.cell_dims);
         let background_override = Rc::clone(&self.background_override);
         let preedit = Rc::clone(&self.preedit);
+        let hints = self.hints.clone();
         let sprite_cache = Rc::clone(&self.sprite_cache);
         let blink_clock = Rc::clone(&self.blink_clock);
         let visual_bell_flash = Rc::clone(&self.visual_bell_flash);
@@ -876,6 +955,7 @@ impl TerminalWidget {
                     background_override: bg_override,
                     visual_bell_flash: flash,
                     background_image: background_image.borrow().clone(),
+                    hints: hints.session(),
                 };
                 let mut sprites = sprite_cache.borrow_mut();
                 let blink_phase = blink_clock.borrow().phase();
@@ -929,13 +1009,19 @@ impl TerminalWidget {
         // Create our own IM context
         let im_context = gtk4::IMMulticontext::new();
         im_context.set_client_widget(Some(&self.drawing_area));
+        self.hints.set_input_method(im_context.clone());
 
         // IM commit: receives confirmed text from the input method
         let terminal_commit = Arc::clone(&terminal);
         let broadcast_commit = Rc::clone(&self.broadcast);
         let broadcast_commit_own = Arc::clone(&terminal);
         let drawing_area_commit = self.drawing_area.clone();
+        let hints_commit = self.hints.clone();
         im_context.connect_commit(move |_, text| {
+            // Nothing typed while labels are up reaches the program.
+            if hints_commit.is_active() {
+                return;
+            }
             let mut term = terminal_commit.lock();
             term.scroll_viewport_to_bottom();
             let route = KeyRoute::Text(text.to_string());
@@ -984,6 +1070,7 @@ impl TerminalWidget {
         // Manage IM focus when the DrawingArea gains/loses keyboard focus
         let im_focus = im_context.clone();
         let enhanced_focus = Rc::clone(&enhanced_keys);
+        let hints_focus = self.hints.clone();
         self.drawing_area.connect_has_focus_notify(move |widget| {
             if widget.has_focus() {
                 im_focus.focus_in();
@@ -992,6 +1079,8 @@ impl TerminalWidget {
                 // A compositor may not deliver key-up after focus moves.
                 // Do not classify the next physical press as a repeat.
                 enhanced_focus.borrow_mut().clear();
+                hints_focus.reset();
+                widget.queue_draw();
             }
         });
         // If the drawing area already has focus, activate IM immediately
@@ -1006,8 +1095,10 @@ impl TerminalWidget {
         let im_key = im_context.clone();
         let enhanced_keys_down = Rc::clone(&enhanced_keys);
         key_controller.connect_key_pressed(move |controller, keyval, keycode, state| {
-            // Reset scroll to bottom on any user input
-            {
+            // Reset scroll to bottom on any user input. A bare modifier is
+            // not input yet: it may start a shortcut that works on the lines
+            // scrolled to, such as keyboard hints.
+            if !hint_mode::is_modifier_key(keyval) {
                 let mut term = terminal_key.lock();
                 if !term.is_at_bottom() {
                     term.scroll_viewport_to_bottom();
@@ -1174,6 +1265,7 @@ impl TerminalWidget {
         let broadcast_release = Rc::clone(&self.broadcast);
         let broadcast_release_own = Arc::clone(&terminal);
         let enhanced_keys_up = Rc::clone(&enhanced_keys);
+        let hints_release = self.hints.clone();
         key_controller.connect_key_released(move |controller, _keyval, keycode, state| {
             if let Some(reported) = enhanced_keys_up.borrow_mut().remove(&keycode) {
                 let modifiers = gtk_state_to_modifiers(state);
@@ -1203,12 +1295,29 @@ impl TerminalWidget {
                 );
                 return;
             }
+            if hints_release.is_active() {
+                return;
+            }
             if let Some(event) = controller.current_event() {
                 im_release.filter_keypress(&event);
             }
         });
 
         self.drawing_area.add_controller(key_controller);
+
+        // Any click ends hint mode and then does what it always does.
+        let hints_click = GestureClick::new();
+        hints_click.set_button(0);
+        hints_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let hints = self.hints.clone();
+        let drawing_area_hints = self.drawing_area.clone();
+        hints_click.connect_pressed(move |_, _, _, _| {
+            if hints.is_active() {
+                hints.cancel();
+                drawing_area_hints.queue_draw();
+            }
+        });
+        self.drawing_area.add_controller(hints_click);
 
         // Selection state: tracks whether we're in a drag operation
         let selecting = Rc::new(RefCell::new(false));
@@ -1714,11 +1823,16 @@ impl TerminalWidget {
         let terminal_scroll = Arc::clone(&terminal);
         let drawing_area_scroll = self.drawing_area.clone();
         let last_position_scroll = Rc::clone(&last_position);
+        let hints_scroll = self.hints.clone();
 
         // Lines of cursor-key / viewport movement per wheel notch.
         const SCROLL_LINES: usize = 3;
 
         scroll_controller.connect_scroll(move |controller, _dx, dy| {
+            if hints_scroll.is_active() {
+                hints_scroll.cancel();
+                drawing_area_scroll.queue_draw();
+            }
             let up = dy < 0.0;
             let state = controller
                 .current_event()
@@ -2260,6 +2374,7 @@ impl TerminalWidget {
             on_bell: Rc::new(RefCell::new(None)),
             on_title_change: Rc::new(RefCell::new(None)),
             preedit: Rc::new(RefCell::new(PreeditState::default())),
+            hints: HintMode::default(),
             on_file_transfer: Rc::new(RefCell::new(None)),
             visual_bell_flash: Rc::new(RefCell::new(None)),
             dnd_destination: Rc::new(RefCell::new(DndDestination::default())),
@@ -2370,6 +2485,7 @@ impl TerminalWidget {
             on_bell: Rc::new(RefCell::new(None)),
             on_title_change: Rc::new(RefCell::new(None)),
             preedit: Rc::new(RefCell::new(PreeditState::default())),
+            hints: HintMode::default(),
             on_file_transfer: Rc::new(RefCell::new(None)),
             visual_bell_flash: Rc::new(RefCell::new(None)),
             dnd_destination: Rc::new(RefCell::new(DndDestination::default())),
@@ -3469,6 +3585,7 @@ struct RenderConfig<'a> {
     /// Loaded background image, if configured. Painted under default cell
     /// backgrounds; explicit cell colors still cover it.
     background_image: Option<LoadedBackgroundImage>,
+    hints: Option<HintSession>,
 }
 
 /// A decoded background image ready to paint.
@@ -3959,6 +4076,17 @@ fn draw_terminal(
         cr.set_source_rgb(r, g, b);
         cr.rectangle(x, y + cell_height - 1.0, preedit_width, 1.0);
         cr.fill().ok();
+    }
+
+    if let Some(session) = &config.hints {
+        hint_mode::draw_overlay(
+            cr,
+            &layout,
+            screen,
+            session,
+            config.cell_dims,
+            palette.cursor,
+        );
     }
 
     // Draw scrollbar overlay when there is scrollback content

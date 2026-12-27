@@ -770,6 +770,12 @@ pub struct ShortcutsConfig {
     pub find_next: String,
     pub find_previous: String,
     pub reset: String,
+    /// Label the URLs and paths on screen and open the chosen one.
+    pub hints_open: String,
+    /// Same labels; the chosen text goes to the clipboard.
+    pub hints_copy: String,
+    /// Same labels; the chosen text is typed into the terminal.
+    pub hints_paste: String,
 }
 
 impl Default for ShortcutsConfig {
@@ -811,6 +817,9 @@ impl Default for ShortcutsConfig {
             find_next: "F3".into(),
             find_previous: "Shift+F3".into(),
             reset: "Ctrl+Shift+R".into(),
+            hints_open: "Ctrl+Shift+H".into(),
+            hints_copy: "Ctrl+Shift+J".into(),
+            hints_paste: "Ctrl+Shift+K".into(),
         }
     }
 }

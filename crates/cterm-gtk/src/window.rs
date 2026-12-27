@@ -1,5 +1,6 @@
 //! Main window implementation
 
+use cterm_core::hints::HintAction;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -352,6 +353,9 @@ fn gtk_action_activation(action: &Action) -> GtkActionActivation {
         Action::FindPrevious => GtkActionActivation::simple("find-previous"),
         Action::ResetTerminal => GtkActionActivation::simple("reset"),
         Action::QuickOpenTemplate => GtkActionActivation::simple("quick-open"),
+        Action::HintsOpen => GtkActionActivation::simple("hints-open"),
+        Action::HintsCopy => GtkActionActivation::simple("hints-copy"),
+        Action::HintsPaste => GtkActionActivation::simple("hints-paste"),
     }
 }
 
@@ -774,6 +778,40 @@ fn register_terminal_view_actions(window: &ApplicationWindow, context: &Terminal
         let context = context.clone();
         let gtk_action = gio::SimpleAction::new(name, None);
         gtk_action.connect_activate(move |_, _| perform_terminal_view_action(&context, &action));
+        window.add_action(&gtk_action);
+    }
+}
+
+/// The terminal of the focused pane in the current tab. The tab list is not
+/// left borrowed.
+fn active_terminal(
+    notebook: &Notebook,
+    tabs: &Rc<RefCell<Vec<TabEntry>>>,
+) -> Option<Rc<TerminalWidget>> {
+    let page = notebook.current_page()?;
+    tabs.borrow()
+        .get(page as usize)
+        .map(|tab| Rc::clone(&tab.terminal))
+}
+
+fn register_hint_actions(
+    window: &ApplicationWindow,
+    notebook: &Notebook,
+    tabs: &Rc<RefCell<Vec<TabEntry>>>,
+) {
+    for (name, action) in [
+        ("hints-open", HintAction::Open),
+        ("hints-copy", HintAction::Copy),
+        ("hints-paste", HintAction::Paste),
+    ] {
+        let notebook = notebook.clone();
+        let tabs = Rc::clone(tabs);
+        let gtk_action = gio::SimpleAction::new(name, None);
+        gtk_action.connect_activate(move |_, _| {
+            if let Some(terminal) = active_terminal(&notebook, &tabs) {
+                terminal.start_hints(action);
+            }
+        });
         window.add_action(&gtk_action);
     }
 }
@@ -1217,6 +1255,7 @@ impl CtermWindow {
             tabs: Rc::clone(&tabs),
         };
         register_terminal_view_actions(window, &terminal_view_context);
+        register_hint_actions(window, &notebook, &tabs);
 
         // File menu actions
         {
@@ -2886,7 +2925,25 @@ impl CtermWindow {
         let shortcuts = Rc::clone(&self.shortcuts);
         let window = self.window.clone();
 
-        key_controller.connect_key_pressed(move |_, keyval, _keycode, state| {
+        let notebook = self.notebook.clone();
+        let tabs = Rc::clone(&self.tabs);
+        let notebook_release = notebook.clone();
+        let tabs_release = Rc::clone(&tabs);
+        key_controller.connect_key_released(move |_, _, keycode, _| {
+            if let Some(terminal) = active_terminal(&notebook_release, &tabs_release) {
+                terminal.release_hint_key(keycode);
+            }
+        });
+
+        key_controller.connect_key_pressed(move |_, keyval, keycode, state| {
+            let terminal = active_terminal(&notebook, &tabs);
+            if terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.hint_key_is_held(keycode))
+            {
+                return glib::Propagation::Stop;
+            }
+
             // Convert GTK modifiers to our modifiers
             let mut modifiers = gtk_modifiers_to_modifiers(state);
 
@@ -2900,16 +2957,31 @@ impl CtermWindow {
                 }
             }
 
-            let Some(key) = keyval_to_keycode(keyval) else {
-                return glib::Propagation::Proceed;
-            };
-            let action = shortcuts.borrow().match_event(key, modifiers).cloned();
+            let action = keyval_to_keycode(keyval)
+                .and_then(|key| shortcuts.borrow().match_event(key, modifiers).cloned());
+            let hint_shortcut = matches!(
+                action,
+                Some(Action::HintsOpen | Action::HintsCopy | Action::HintsPaste)
+            );
+
+            // While labels are up every key belongs to them: no other
+            // shortcut runs and nothing reaches the program.
+            if let Some(terminal) = terminal.as_ref() {
+                if terminal.hints_active() && !hint_shortcut {
+                    terminal.hint_key_pressed(keyval, keycode, state);
+                    return glib::Propagation::Stop;
+                }
+            }
+
             let Some(action) = action else {
                 return glib::Propagation::Proceed;
             };
 
             if !text_field_takes(&window, &action) {
                 activate_shared_action(&window, &action);
+                if let Some(terminal) = terminal.filter(|_| hint_shortcut) {
+                    terminal.hold_hint_key(keycode);
+                }
             }
             glib::Propagation::Stop
         });
@@ -2934,6 +3006,9 @@ impl CtermWindow {
                 let tabs_borrowed = tabs.borrow();
                 if let Some(tab) = tabs_borrowed.get(page_idx as usize) {
                     tab.terminal.send_focus_event(is_active);
+                    if !is_active {
+                        tab.terminal.reset_hints();
+                    }
                 }
             }
 
@@ -2973,7 +3048,7 @@ impl CtermWindow {
         let tabs = Rc::clone(&self.tabs);
         let window = self.window.clone();
 
-        focus_controller.connect_key_pressed(move |_controller, keyval, _keycode, state| {
+        focus_controller.connect_key_pressed(move |_controller, keyval, keycode, state| {
             // Skip modifier keys and menu activation keys
             let is_modifier = matches!(
                 keyval,
@@ -2998,6 +3073,14 @@ impl CtermWindow {
             if gtk4::prelude::RootExt::focus(&window)
                 .is_some_and(|widget| widget.is::<gtk4::Text>() || is_in_search_bar(&widget))
             {
+                return glib::Propagation::Proceed;
+            }
+
+            // Hint mode takes its keys in the shortcut controller; they must
+            // not be forwarded to the program from here.
+            if active_terminal(&notebook, &tabs).is_some_and(|terminal| {
+                terminal.hints_active() || terminal.hint_key_is_held(keycode)
+            }) {
                 return glib::Propagation::Proceed;
             }
 
@@ -5947,6 +6030,9 @@ mod tests {
             (Action::FindNext, "find-next"),
             (Action::FindPrevious, "find-previous"),
             (Action::ResetTerminal, "reset"),
+            (Action::HintsOpen, "hints-open"),
+            (Action::HintsCopy, "hints-copy"),
+            (Action::HintsPaste, "hints-paste"),
         ] {
             assert_eq!(
                 gtk_action_activation(&action),
@@ -5997,6 +6083,9 @@ mod tests {
             Action::FindNext,
             Action::FindPrevious,
             Action::ResetTerminal,
+            Action::HintsOpen,
+            Action::HintsCopy,
+            Action::HintsPaste,
         ] {
             assert!(!is_managed_restricted_action(&action), "{action:?}");
         }

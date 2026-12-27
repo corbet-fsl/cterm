@@ -43,11 +43,13 @@ is omitted for readability.
   fallback for missing/unparseable/negative values, saturation above 1.0,
   `rgb:rr/gg/bb@opacity` query replies, and snapshot survival through an
   additive proto field — verified live against Kitty 0.48.2.
-- Keyboard-hints matcher core: URL (`http(s)://`, `file://`, `www.`)
-  and file-path (`/`- and `~`-rooted) candidates with cell-accurate
-  coordinates, trailing-punctuation trimming, home-row labels, and a
-  256-match cap. Native overlay rendering plus open/copy/paste actions
-  follow per backend.
+- Keyboard hints on GTK: `Ctrl+Shift+H` labels the URLs (`http(s)://`,
+  `file://`, `www.`) and `/`- or `~/`-rooted paths shown in the focused pane;
+  typing a label opens the match, `Ctrl+Shift+J` (or Shift on the label)
+  copies it and `Ctrl+Shift+K` (or Ctrl on the label) pastes it
+  (`hints_open`, `hints_copy`, `hints_paste`). Keys typed in hint mode never
+  reach the program. Only web addresses and existing local paths are opened,
+  and files that could be run only get their folder shown. Cocoa/Win32 follow.
 - Background images on GTK (`background_image` plus opacity and
   cover/contain/stretch/tile fit): painted under default cell backgrounds
   while explicit colors still cover them, verified with text rendered over
@@ -396,6 +398,7 @@ is omitted for readability.
   `docs/transfer-bypass-policy.md`, whose 5 open questions stay open).
 
 ### Fixed
+- A bare modifier key no longer jumps a scrolled-back view to the bottom.
 - GTK and macOS tab synchronization reconnects after daemon stream failures
   and refreshes session membership and metadata to recover missed events.
   Daemon event-buffer overflow now reports data loss instead of silently

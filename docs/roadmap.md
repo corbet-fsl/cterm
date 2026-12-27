@@ -16,7 +16,7 @@ where only real backends prove it.
 
 | # | Feature | Source / Standard | Status in cterm | Value | Effort |
 |---|---|---|---|---|---|
-| 1 | Hints mode (keyboard selection of URLs/files/words as overlay) | kitty hints, WezTerm QuickSelect | Core done (URL + path matchers, cell-accurate coords, home-row labels, 256-match cap); overlay + open/copy/paste actions follow per backend | High — core mouseless workflow | Medium |
+| 1 | Hints mode (keyboard selection of URLs/files/words as overlay) | kitty hints, WezTerm QuickSelect | Done on GTK (URL + path labels, open/copy/paste); words, OSC 8 links and Cocoa/Win32 overlays open | High — core mouseless workflow | Medium |
 | 2 | OSC 133 `click-events` + `cl=line` (click into active prompt moves cursor) | Ghostty 1.3, Fish 4.1+, Nushell, semantic-prompts proposal | Core done (`click_events=1&#124;2`, `special_key=1`, prompt detection, arrow-walk; `cl=line` needs the proposal text); native mouse-hook wiring open | High — felt daily, shells already support it | Small–Medium |
 | 3 | ConEmu OSC `9;4` progress (native GUI progress bar) | ConEmu, Ghostty 1.2 renders it | Core done (parse + per-session state, all five states, clamping); renderer surfacing follows per backend | Medium — visible builds/downloads | Small |
 | 4 | Broadcast input to all panes/splits | tmux synchronize-panes, WezTerm | Shared action + config + GTK fan-out done (per-tab toggle, per-pane encoding, releases included); Cocoa/Win32 deferred, pastes follow later | Medium — parallel deploys/logs | Small–Medium (pure app logic) |
@@ -76,8 +76,6 @@ blocked on hardware or providers.
   First frames decode today. Full animation needs multi-frame decode
   plumbed into the existing Kitty frame store; ICC needs a color-management
   library choice (pure-Rust `qcms` vs system lcms2) — dependency decision.
-- **#1 follow-up: hints overlay + actions.** Core matcher/labels are in.
-  Remaining: overlay rendering per backend plus open/copy/paste actions
-  (open needs a URL handler policy: `xdg-open` equivalent per platform —
-  mild security surface, decide the allowlist approach with the
-  transfer-prompt philosophy in mind).
+- **#1 follow-up: hints beyond GTK URLs and paths.** Open: word and OSC 8
+  hyperlink candidates, relative paths, and overlays for Cocoa/Win32 on the
+  shared `cterm_core::hints` session and open check.

@@ -159,7 +159,41 @@ prompt_next = "Ctrl+Shift+X"
 find = "Ctrl+Shift+F"
 find_next = "F3"
 find_previous = "Shift+F3"
+
+# Keyboard hints (GTK only for now)
+hints_open = "Ctrl+Shift+H"
+hints_copy = "Ctrl+Shift+J"
+hints_paste = "Ctrl+Shift+K"
 ```
+
+#### Keyboard hints
+
+A hint shortcut puts letter labels on the URLs and file paths shown in the
+focused pane (including a scrolled-back view). Type a label to choose one:
+
+- `hints_open` opens it, `hints_copy` copies it, `hints_paste` types it into
+  the terminal. Holding Shift while typing a label copies it and holding Ctrl
+  while typing a label pastes it, in any mode.
+- Escape, any key that does not continue a label, a click, scrolling or losing
+  focus leaves the mode. Backspace takes back a typed letter. Keys typed while
+  the labels are up are never sent to the program.
+- A pasted hint has its control characters removed and is bracketed when the
+  program asked for bracketed paste, so it does not submit anything by itself.
+
+Matched are `http://`, `https://`, `file://` and `www.` addresses and paths
+beginning with `/` or `~/`. Relative paths are not matched. Lines that the
+terminal wrapped itself are read as one; text that a full-screen program broke
+into rows on its own is not.
+
+Text on screen is untrusted, so opening is limited:
+
+- Only `http`, `https` and local `file` addresses and paths that exist on the
+  machine cterm runs on are opened (a path printed by a remote session is
+  looked up locally). The target goes to the desktop opener as one argument,
+  never through a shell. A trailing `:line:column` is ignored.
+- A file is handed to the opener only if it is not executable and has a known
+  document, image, media or source extension. For anything else, such as
+  scripts, programs, `.desktop` files or HTML, its folder is opened instead.
 
 ## Sticky Tabs (`sticky_tabs.toml`)
 

@@ -382,6 +382,12 @@ pub enum Action {
     FindPrevious,
     ResetTerminal,
     QuickOpenTemplate,
+
+    // Keyboard hints: label the URLs and paths on screen, then open, copy
+    // or paste the chosen one.
+    HintsOpen,
+    HintsCopy,
+    HintsPaste,
 }
 
 /// Stable identifiers for built-in actions.
@@ -431,6 +437,9 @@ pub mod action_ids {
     pub const FIND_PREVIOUS: &str = "cterm:find-previous";
     pub const RESET_TERMINAL: &str = "cterm:reset-terminal";
     pub const QUICK_OPEN_TEMPLATE: &str = "cterm:quick-open-template";
+    pub const HINTS_OPEN: &str = "cterm:hints-open";
+    pub const HINTS_COPY: &str = "cterm:hints-copy";
+    pub const HINTS_PASTE: &str = "cterm:hints-paste";
 
     /// Every stable built-in action identifier.
     pub const BUILTIN: &[&str] = &[
@@ -469,6 +478,9 @@ pub mod action_ids {
         FIND_PREVIOUS,
         RESET_TERMINAL,
         QUICK_OPEN_TEMPLATE,
+        HINTS_OPEN,
+        HINTS_COPY,
+        HINTS_PASTE,
     ];
 }
 
@@ -609,6 +621,9 @@ impl Action {
             Self::FindPrevious => ids::FIND_PREVIOUS,
             Self::ResetTerminal => ids::RESET_TERMINAL,
             Self::QuickOpenTemplate => ids::QUICK_OPEN_TEMPLATE,
+            Self::HintsOpen => ids::HINTS_OPEN,
+            Self::HintsCopy => ids::HINTS_COPY,
+            Self::HintsPaste => ids::HINTS_PASTE,
         }
     }
 
@@ -684,6 +699,9 @@ impl TryFrom<&ActionInvocation> for Action {
             ids::FIND_PREVIOUS => no_parameter(invocation, Self::FindPrevious),
             ids::RESET_TERMINAL => no_parameter(invocation, Self::ResetTerminal),
             ids::QUICK_OPEN_TEMPLATE => no_parameter(invocation, Self::QuickOpenTemplate),
+            ids::HINTS_OPEN => no_parameter(invocation, Self::HintsOpen),
+            ids::HINTS_COPY => no_parameter(invocation, Self::HintsCopy),
+            ids::HINTS_PASTE => no_parameter(invocation, Self::HintsPaste),
             unknown => Err(ActionInvocationError::UnknownId(unknown.to_string())),
         }?;
 
@@ -842,6 +860,9 @@ mod tests {
             Action::FindText,
             Action::ResetTerminal,
             Action::QuickOpenTemplate,
+            Action::HintsOpen,
+            Action::HintsCopy,
+            Action::HintsPaste,
         ]
     }
 
@@ -895,6 +916,9 @@ mod tests {
             (Action::FindText, "cterm:find-text"),
             (Action::ResetTerminal, "cterm:reset-terminal"),
             (Action::QuickOpenTemplate, "cterm:quick-open-template"),
+            (Action::HintsOpen, "cterm:hints-open"),
+            (Action::HintsCopy, "cterm:hints-copy"),
+            (Action::HintsPaste, "cterm:hints-paste"),
         ];
 
         for (action, expected) in cases {

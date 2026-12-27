@@ -97,6 +97,9 @@ impl ShortcutManager {
         manager.bind_str(&config.find_next, Action::FindNext);
         manager.bind_str(&config.find_previous, Action::FindPrevious);
         manager.bind_str(&config.reset, Action::ResetTerminal);
+        manager.bind_str(&config.hints_open, Action::HintsOpen);
+        manager.bind_str(&config.hints_copy, Action::HintsCopy);
+        manager.bind_str(&config.hints_paste, Action::HintsPaste);
 
         manager
     }
@@ -211,6 +214,11 @@ impl ShortcutManager {
             Shortcut::new(KeyCode::F3, Modifiers::SHIFT),
             Action::FindPrevious,
         );
+
+        // Keyboard hints
+        self.bind(Shortcut::ctrl_shift(KeyCode::H), Action::HintsOpen);
+        self.bind(Shortcut::ctrl_shift(KeyCode::J), Action::HintsCopy);
+        self.bind(Shortcut::ctrl_shift(KeyCode::K), Action::HintsPaste);
 
         // Quick open (Cmd+G on macOS, Ctrl+Shift+G on Linux/Windows)
         #[cfg(target_os = "macos")]
@@ -522,6 +530,28 @@ mod tests {
         let shortcut = Shortcut::ctrl_shift(KeyCode::T);
         let formatted = format_shortcut(&shortcut);
         assert_eq!(formatted, "Ctrl+Shift+T");
+    }
+
+    #[test]
+    fn hint_shortcuts_come_from_the_config() {
+        let config = ShortcutsConfig {
+            hints_copy: "Ctrl+Alt+C".into(),
+            ..Default::default()
+        };
+        let manager = ShortcutManager::from_config(&config);
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(
+            manager.match_event(KeyCode::H, ctrl_shift),
+            Some(&Action::HintsOpen)
+        );
+        assert_eq!(
+            manager.match_event(KeyCode::C, Modifiers::CTRL | Modifiers::ALT),
+            Some(&Action::HintsCopy)
+        );
+        assert_eq!(
+            manager.match_event(KeyCode::K, ctrl_shift),
+            Some(&Action::HintsPaste)
+        );
     }
 
     #[test]
