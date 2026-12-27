@@ -389,6 +389,18 @@ impl TerminalWidget {
         }
     }
 
+    /// Paste text into the terminal, honoring bracketed paste mode (DECSET 2004).
+    pub fn paste_text(&self, text: &str) {
+        let mut term = self.terminal.lock();
+        term.scroll_viewport_to_bottom();
+        let paste = format_paste_text(text, term.screen().modes.bracketed_paste);
+        if let Err(e) = term.write_str(&paste) {
+            log::error!("Failed to paste to terminal: {}", e);
+        }
+        drop(term);
+        self.drawing_area.queue_draw();
+    }
+
     /// Set an optional background color override (hex string like "#1a1b26")
     #[allow(dead_code)]
     pub fn set_background_override(&self, color: Option<&str>) {
@@ -874,13 +886,10 @@ impl TerminalWidget {
         primary.read_text_async(None::<&gio::Cancellable>, move |result| {
             if let Ok(Some(text)) = result {
                 let mut term = terminal.lock();
-                // Use bracketed paste if enabled
-                let paste_text = if term.screen().modes.bracketed_paste {
-                    format!("\x1b[200~{}\x1b[201~", text)
-                } else {
-                    text.to_string()
-                };
+                term.scroll_viewport_to_bottom();
+                let paste_text = format_paste_text(&text, term.screen().modes.bracketed_paste);
                 let _ = term.write_str(&paste_text);
+                drop(term);
                 drawing_area.queue_draw();
             }
         });
@@ -1630,13 +1639,11 @@ impl TerminalWidget {
                 primary.read_text_async(None::<&gio::Cancellable>, move |result| {
                     if let Ok(Some(text)) = result {
                         let mut term = terminal.lock();
-                        // Use bracketed paste if enabled
-                        let paste_text = if term.screen().modes.bracketed_paste {
-                            format!("\x1b[200~{}\x1b[201~", text)
-                        } else {
-                            text.to_string()
-                        };
+                        term.scroll_viewport_to_bottom();
+                        let paste_text =
+                            format_paste_text(&text, term.screen().modes.bracketed_paste);
                         let _ = term.write_str(&paste_text);
+                        drop(term);
                         drawing_area.queue_draw();
                     }
                 });
@@ -2265,12 +2272,12 @@ impl TerminalWidget {
                 match build_pty_input(&info_for_cb, action) {
                     Ok(text) => {
                         let mut term = terminal.lock();
-                        if use_bracketed && term.screen().modes.bracketed_paste {
-                            let paste = format!("\x1b[200~{}\x1b[201~", text);
-                            let _ = term.write_str(&paste);
-                        } else {
-                            let _ = term.write_str(&text);
-                        }
+                        term.scroll_viewport_to_bottom();
+                        let paste = format_paste_text(
+                            &text,
+                            use_bracketed && term.screen().modes.bracketed_paste,
+                        );
+                        let _ = term.write_str(&paste);
                     }
                     Err(e) => {
                         log::error!("Failed to build PTY input for dropped file: {}", e);
@@ -3623,6 +3630,18 @@ fn calculate_cell_dimensions(font_family: &str, font_size: f64) -> CellDimension
         fallback.height
     );
     fallback
+}
+
+/// Format clipboard text for PTY input, wrapping in bracketed paste markers
+/// when enabled and stripping embedded bracket sequences so pasted text
+/// cannot break out of bracketed paste mode.
+pub(crate) fn format_paste_text(text: &str, bracketed: bool) -> String {
+    if bracketed {
+        let safe = text.replace("\x1b[201~", "").replace("\x1b[200~", "");
+        format!("\x1b[200~{safe}\x1b[201~")
+    } else {
+        text.to_string()
+    }
 }
 
 /// Messages from PTY reader thread
@@ -5224,5 +5243,15 @@ mod kitty_color_tests {
 
         flush_deferred_ui_callbacks(deferred, &on_bell, &on_title_change);
         assert_eq!(*calls.borrow(), vec!["bell", "title:hi"]);
+    }
+
+    #[test]
+    fn format_paste_text_respects_bracketed_paste_and_strips_markers() {
+        assert_eq!(format_paste_text("a\nb", false), "a\nb");
+        assert_eq!(format_paste_text("a\nb", true), "\x1b[200~a\nb\x1b[201~");
+        assert_eq!(
+            format_paste_text("x\x1b[201~bad\x1b[200~y", true),
+            "\x1b[200~xbady\x1b[201~"
+        );
     }
 }

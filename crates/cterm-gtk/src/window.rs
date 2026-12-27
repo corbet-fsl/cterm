@@ -1729,7 +1729,7 @@ impl CtermWindow {
                             if let Some(page_idx) = notebook_paste.current_page() {
                                 let tabs = tabs_paste.borrow();
                                 if let Some(tab) = tabs.get(page_idx as usize) {
-                                    tab.terminal.write_str(&text);
+                                    tab.terminal.paste_text(&text);
                                 }
                             }
                         }
