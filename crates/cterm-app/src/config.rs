@@ -2607,4 +2607,28 @@ size = 12
             assert_eq!(parsed.tabs.tab_bar_position, expected);
         }
     }
+
+    #[test]
+    fn test_partial_custom_theme_colors_uses_defaults() {
+        use cterm_core::color::{ColorPalette, Rgb};
+
+        let parsed: Config = toml::from_str(
+            r#"
+[appearance.custom_theme.colors]
+foreground = { r = 1, g = 2, b = 3 }
+"#,
+        )
+        .unwrap();
+        let colors = parsed
+            .appearance
+            .custom_theme
+            .expect("custom_theme should be present")
+            .colors;
+        let default = ColorPalette::default();
+        assert_eq!(colors.foreground, Rgb::new(1, 2, 3));
+        assert_eq!(colors.background, default.background);
+        assert_eq!(colors.cursor, default.cursor);
+        assert_eq!(colors.selection, default.selection);
+        assert_eq!(colors.ansi, default.ansi);
+    }
 }

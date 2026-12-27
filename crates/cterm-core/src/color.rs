@@ -331,6 +331,7 @@ impl Color {
 
 /// Color palette for rendering
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ColorPalette {
     /// 16 ANSI colors
     pub ansi: [Rgb; 16],
@@ -581,5 +582,96 @@ mod tests {
         let gray = index_to_rgb(244, &palette);
         assert_eq!(gray.r, gray.g);
         assert_eq!(gray.g, gray.b);
+    }
+
+    #[test]
+    fn test_partial_color_palette_uses_defaults() {
+        use serde::de::{self, IntoDeserializer, MapAccess, Visitor};
+
+        struct SingleFieldPalette(Option<Rgb>);
+        impl<'de> de::Deserializer<'de> for SingleFieldPalette {
+            type Error = de::value::Error;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                struct SingleMap(Option<Rgb>);
+                impl<'de> MapAccess<'de> for SingleMap {
+                    type Error = de::value::Error;
+                    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+                        &mut self,
+                        seed: K,
+                    ) -> Result<Option<K::Value>, Self::Error> {
+                        if self.0.is_some() {
+                            seed.deserialize("foreground".into_deserializer()).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+                        &mut self,
+                        seed: V,
+                    ) -> Result<V::Value, Self::Error> {
+                        struct RgbMap(Rgb, u8);
+                        impl<'de> MapAccess<'de> for RgbMap {
+                            type Error = de::value::Error;
+                            fn next_key_seed<K: de::DeserializeSeed<'de>>(
+                                &mut self,
+                                seed: K,
+                            ) -> Result<Option<K::Value>, Self::Error> {
+                                let key = match self.1 {
+                                    0 => "r",
+                                    1 => "g",
+                                    2 => "b",
+                                    _ => return Ok(None),
+                                };
+                                seed.deserialize(key.into_deserializer()).map(Some)
+                            }
+                            fn next_value_seed<V: de::DeserializeSeed<'de>>(
+                                &mut self,
+                                seed: V,
+                            ) -> Result<V::Value, Self::Error> {
+                                let val = match self.1 {
+                                    0 => self.0.r,
+                                    1 => self.0.g,
+                                    _ => self.0.b,
+                                };
+                                self.1 += 1;
+                                seed.deserialize(val.into_deserializer())
+                            }
+                        }
+                        struct RgbDe(Rgb);
+                        impl<'de> de::Deserializer<'de> for RgbDe {
+                            type Error = de::value::Error;
+                            fn deserialize_any<VV: Visitor<'de>>(
+                                self,
+                                v: VV,
+                            ) -> Result<VV::Value, Self::Error> {
+                                v.visit_map(RgbMap(self.0, 0))
+                            }
+                            serde::forward_to_deserialize_any! {
+                                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+                                string bytes byte_buf option unit unit_struct newtype_struct seq
+                                tuple tuple_struct map struct enum identifier ignored_any
+                            }
+                        }
+                        let rgb = self.0.take().unwrap();
+                        seed.deserialize(RgbDe(rgb))
+                    }
+                }
+                visitor.visit_map(SingleMap(self.0))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+                option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
+                identifier ignored_any
+            }
+        }
+
+        let fg = Rgb::new(1, 2, 3);
+        let parsed = ColorPalette::deserialize(SingleFieldPalette(Some(fg))).unwrap();
+        let default = ColorPalette::default();
+        assert_eq!(parsed.foreground, fg);
+        assert_eq!(parsed.background, default.background);
+        assert_eq!(parsed.cursor, default.cursor);
+        assert_eq!(parsed.selection, default.selection);
+        assert_eq!(parsed.ansi, default.ansi);
     }
 }
