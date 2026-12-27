@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Wayland pane UI/action gate (mirrors build.yml test-linux Run Wayland pane
-# UI/action test step, no weakening). Builds run in the repo flake environment
-# (GTK/Wayland/protobuf); weston comes from the Crow worker PATH.
+# Wayland pane UI/action gate. Builds run in the repo flake environment
+# (GTK/Wayland/protobuf); weston comes from the worker PATH.
 export CTERM_UI_WORKER_PATH="$PATH"
 exec nix develop --no-update-lock-file --command bash -euo pipefail -c '
   export PATH="$CTERM_UI_WORKER_PATH:$PATH"

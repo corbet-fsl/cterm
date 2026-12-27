@@ -113,15 +113,9 @@ up to +63% minute-to-minute (all parser benches within +/-3% on the rerun,
 mint-then-check passed all 9. Regression verdicts require full pinned runs
 plus the re-run discipline above.
 
-## CI gate (APPLIED 2026-09-07 — Julian's go; see `benchmarks.yml` `perf-gate`)
+## CI gate
 
-```yaml
-# benchmarks.yml `perf-gate` (as applied): PRs touching cterm-core mint on
-# the base ref, carry target/criterion/pr-base into the head tree, and check
-# with one confirmation rerun before failing. Threshold 10% (script default);
-# baselines stay host-local, HTML report retention unchanged (30 days).
-```
-
-Decided 2026-09-07: (a) path-gated PRs on `crates/cterm-core/**`; (b) 10%
-default; (c) fail-with-rerun; (d) reuse the existing 30-day HTML artifact.
-The local-only procedure below still applies for pre-push verification.
+The `benchmarks.yml` GitHub workflow that ran this gate has been removed;
+benchmarks are local-only now. The earlier procedure (path-gated PRs on
+`crates/cterm-core/**`, 10% threshold, fail-with-rerun, host-local baselines)
+still applies for pre-push verification via `scripts/check_perf_baseline.sh`.

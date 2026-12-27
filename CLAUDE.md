@@ -89,8 +89,8 @@ before each commit, and keep commits scoped to one logical change.
 ### Release Process
 
 Releases are cut manually. The whole workspace shares one version via
-`[workspace.package]`, and pushing a `vX.Y.Z` tag triggers `build.yml`, which
-builds the release binaries and creates the GitHub Release.
+`[workspace.package]`; build the release binaries and publish them as a
+Forgejo release for the `vX.Y.Z` tag.
 
 1. Update `CHANGELOG.md` with a new `## [X.Y.Z]` section summarizing the
    changes since the last release.
@@ -101,6 +101,5 @@ builds the release binaries and creates the GitHub Release.
 5. Tag the commit: `git tag vX.Y.Z`.
 6. Push commit and tag: `git push && git push origin vX.Y.Z`.
 
-Tags trigger GitHub Actions to build the release binaries and publish the
-GitHub Release. Never delete/recreate tags once pushed—they become releases
-with published artifacts.
+Never delete/recreate tags once pushed—they become releases with published
+artifacts.

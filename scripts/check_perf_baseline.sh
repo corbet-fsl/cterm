@@ -30,8 +30,7 @@
 # (mint+check round-trip). Full runs take a few minutes locally; full runs
 # are CI's job. Plain `cargo bench -p cterm-core` behavior is unchanged.
 #
-# Deliberately NOT wired into .github/workflows here: flipping the CI
-# switch needs Julian's go (proposed snippet in benches/README.md).
+# Local-only: the former GitHub benchmarks workflow has been removed.
 
 set -euo pipefail
 

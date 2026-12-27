@@ -42,7 +42,7 @@ in the living [parity inventory](docs/parity.md).
 - **Native PTY**: Cross-platform PTY implementation (Unix openpty, Windows ConPTY)
 - **Daemon Architecture**: Terminal sessions live in the `ctermd` daemon and survive UI restarts, upgrades, and crashes
 - **Seamless Upgrades**: Update cterm without losing terminal sessions - daemon keeps sessions alive across restarts
-- **Auto-Update**: Built-in update checker with GitHub releases integration and release notes display
+- **Auto-Update**: Built-in update checker with Forgejo releases integration and release notes display
 - **Debug Log Viewer**: In-app log viewer for troubleshooting (Windows)
 
 ## Platform status
@@ -648,9 +648,9 @@ The modular architecture enables:
 - **cterm-headless**: Headless terminal daemon for remote access (ctermd)
 
 Parser, full-screen redraw, Unicode, resize, and scrollback-reflow performance
-can be measured locally with `cargo bench -p cterm-core`. GitHub Actions runs
-the same deterministic Criterion suite on changes to the benchmarks and on a
-weekly schedule, retaining its HTML report as an artifact.
+can be measured locally with `cargo bench -p cterm-core`. The same
+deterministic Criterion suite runs locally; see
+`crates/cterm-core/benches/README.md` for the local procedure.
 
 ## Built-in Themes
 
@@ -696,4 +696,4 @@ grants and notices; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and
 
 ## Contributing
 
-Contributions are welcome! Please open an issue or pull request on GitHub.
+Contributions are welcome! Please open an issue or pull request on the project forge.
