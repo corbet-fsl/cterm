@@ -560,15 +560,105 @@ fn without_position(path: &Path) -> Option<PathBuf> {
     (rest != text).then(|| PathBuf::from(rest))
 }
 
+fn has_control_chars(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7f)
+        {
+            return true;
+        }
+    }
+    path.as_os_str()
+        .to_string_lossy()
+        .chars()
+        .any(char::is_control)
+}
+
+fn is_unc_or_device_path_str(raw: &str) -> bool {
+    raw.starts_with("//") || raw.starts_with("\\\\") || raw.starts_with("\\??\\")
+}
+
+#[cfg(any(not(unix), test))]
+fn normalize_canonical_path_str(raw: &str) -> Result<PathBuf, OpenRefusal> {
+    if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        let is_local_drive = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), None | Some(b'\\' | b'/'));
+        return if is_local_drive {
+            Ok(PathBuf::from(rest))
+        } else {
+            Err(OpenRefusal::Target)
+        };
+    }
+    if is_unc_or_device_path_str(raw) {
+        return Err(OpenRefusal::Target);
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn normalize_canonical_path(path: &Path) -> Result<PathBuf, OpenRefusal> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path.as_os_str().as_bytes().starts_with(b"//") {
+            return Err(OpenRefusal::Target);
+        }
+        Ok(path.to_path_buf())
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = path.to_str().ok_or(OpenRefusal::Target)?;
+        normalize_canonical_path_str(raw)
+    }
+}
+
+#[cfg(windows)]
+fn reject_unc_symlink_components(path: &Path) -> Result<(), OpenRefusal> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            continue;
+        };
+        let target = if meta.file_type().is_symlink() {
+            Some(std::fs::read_link(&current).map_err(|_| OpenRefusal::Target)?)
+        } else {
+            // Also catch NTFS directory junctions and other readable reparse points.
+            std::fs::read_link(&current).ok()
+        };
+        if let Some(target) = target {
+            if is_unc_or_device_path_str(&target.to_string_lossy()) {
+                return Err(OpenRefusal::Target);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_path(path: &Path) -> Result<OpenTarget, OpenRefusal> {
+    if has_control_chars(path) {
+        return Err(OpenRefusal::Target);
+    }
     // `//server/share` and `\\server\share` would contact another machine just
     // by being looked at.
     let raw = path.as_os_str().to_string_lossy();
-    if !path.is_absolute() || raw.starts_with("//") || raw.starts_with("\\\\") {
+    if !path.is_absolute() || is_unc_or_device_path_str(&raw) {
         return Err(OpenRefusal::Target);
     }
+    #[cfg(windows)]
+    reject_unc_symlink_components(path)?;
     // Judge (and open) what a symlink points at, not its name.
     let path = path.canonicalize().map_err(|_| OpenRefusal::Missing)?;
+    let path = normalize_canonical_path(&path)?;
+    if has_control_chars(&path) {
+        return Err(OpenRefusal::Target);
+    }
     let metadata = path.metadata().map_err(|_| OpenRefusal::Missing)?;
     if metadata.is_dir() {
         return Ok(OpenTarget::Path(path));
@@ -1009,6 +1099,59 @@ mod tests {
         ] {
             let path = write_file(name, contents);
             assert_eq!(open(name), Ok(OpenTarget::Path(path)), "{name} should open");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn percent_decoded_and_symlink_control_chars_are_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let weird = root.join("a\nb.txt");
+        std::fs::write(&weird, b"hello\n").unwrap();
+        std::fs::set_permissions(&weird, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(
+            url_target(&format!("file://{}/a%0ab.txt", root.display())),
+            Err(OpenRefusal::Target)
+        );
+        assert_eq!(
+            url_target("file:///tmp/a%0ab.txt"),
+            Err(OpenRefusal::Target)
+        );
+
+        symlink(&weird, root.join("clean.txt")).unwrap();
+        assert_eq!(
+            open_target(HintKind::FilePath, "~/clean.txt", Some(&root)),
+            Err(OpenRefusal::Target)
+        );
+    }
+
+    #[test]
+    fn canonical_path_guard_strips_local_verbatim_and_rejects_unc_or_device() {
+        assert_eq!(
+            normalize_canonical_path_str(r"\\?\C:\Users\user\notes.txt"),
+            Ok(PathBuf::from(r"C:\Users\user\notes.txt"))
+        );
+        for rejected in [
+            r"\\?\UNC\server\share\notes.txt",
+            r"\\?\unc\server\share\notes.txt",
+            r"\\?\Volume{1234}\notes.txt",
+            r"\\.\COM1",
+            r"\??\UNC\server\share\notes.txt",
+            "//server/share/notes.txt",
+        ] {
+            assert_eq!(
+                normalize_canonical_path_str(rejected),
+                Err(OpenRefusal::Target),
+                "{rejected}"
+            );
+            assert!(
+                is_unc_or_device_path_str(rejected),
+                "{rejected} should be detected as UNC/device path"
+            );
         }
     }
 
