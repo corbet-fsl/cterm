@@ -490,6 +490,7 @@ async fn test_tty_file_transfer_consent_replay_and_relaunch_refusal() {
     let mut events = client
         .stream_events(StreamEventsRequest {
             session_id: create_response.session_id.clone(),
+            fail_on_lag: true,
         })
         .await
         .expect("stream_events failed")
@@ -1351,6 +1352,7 @@ async fn test_transfer_preauth_skips_one_live_dialog() {
     let mut events = client
         .stream_events(StreamEventsRequest {
             session_id: create_response.session_id.clone(),
+            fail_on_lag: true,
         })
         .await
         .expect("stream_events failed")

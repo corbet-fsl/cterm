@@ -587,6 +587,7 @@ impl TerminalService for TerminalServiceImpl {
 
         let session_id = req.session_id.clone();
         let session_detach = session.clone();
+        let fail_on_lag = req.fail_on_lag || req.after_sequence.is_some();
         // Tonic fixes the stream error type to its unboxed Status; this finite
         // replay stream is infallible and never constructs that variant.
         #[allow(clippy::result_large_err)]
@@ -607,14 +608,23 @@ impl TerminalService for TerminalServiceImpl {
                 })
             },
             move |count| {
-                log::warn!(
-                    "stream_output: client lagged, dropped {} messages for session {}; requiring resync",
-                    count,
-                    session_id,
-                );
-                Status::data_loss(format!(
-                    "output stream lagged by {count} chunks; resync from snapshot"
-                ))
+                if fail_on_lag {
+                    log::warn!(
+                        "stream_output: client lagged, dropped {} messages for session {}; requiring resync",
+                        count,
+                        session_id,
+                    );
+                    Some(Status::data_loss(format!(
+                        "output stream lagged by {count} chunks; resync from snapshot"
+                    )))
+                } else {
+                    log::warn!(
+                        "stream_output: legacy client lagged, dropped {} messages for session {}; continuing stream",
+                        count,
+                        session_id,
+                    );
+                    None
+                }
             },
         );
         let stream = replay_stream.chain(live_stream);
@@ -783,19 +793,29 @@ impl TerminalService for TerminalServiceImpl {
             .map_err(Status::from)?;
 
         let rx = session.subscribe_events();
+        let fail_on_lag = req.fail_on_lag;
         let session_id = req.session_id.clone();
         let events = FailingBroadcastStream::new(
             rx,
             |event| event_to_proto(&event),
             move |count| {
-                log::warn!(
-                    "stream_events: client lagged, dropped {} events for session {}; requiring resubscribe",
-                    count,
-                    session_id,
-                );
-                Status::data_loss(format!(
-                    "event stream lagged by {count} events; resubscribe required"
-                ))
+                if fail_on_lag {
+                    log::warn!(
+                        "stream_events: client lagged, dropped {} events for session {}; requiring resubscribe",
+                        count,
+                        session_id,
+                    );
+                    Some(Status::data_loss(format!(
+                        "event stream lagged by {count} events; resubscribe required"
+                    )))
+                } else {
+                    log::warn!(
+                        "stream_events: legacy client lagged, dropped {} events for session {}; continuing stream",
+                        count,
+                        session_id,
+                    );
+                    None
+                }
             },
         );
 
@@ -834,14 +854,23 @@ impl TerminalService for TerminalServiceImpl {
                 })
             },
             move |count| {
-                log::warn!(
-                    "stream_events: client lagged, dropped {} SSH prompts for session {}",
-                    count,
-                    prompt_session_id,
-                );
-                Status::data_loss(format!(
-                    "event stream lagged by {count} SSH prompts; resubscribe required"
-                ))
+                if fail_on_lag {
+                    log::warn!(
+                        "stream_events: client lagged, dropped {} SSH prompts for session {}",
+                        count,
+                        prompt_session_id,
+                    );
+                    Some(Status::data_loss(format!(
+                        "event stream lagged by {count} SSH prompts; resubscribe required"
+                    )))
+                } else {
+                    log::warn!(
+                        "stream_events: legacy client lagged, dropped {} SSH prompts for session {}; continuing stream",
+                        count,
+                        prompt_session_id,
+                    );
+                    None
+                }
             },
         );
 
@@ -865,13 +894,20 @@ impl TerminalService for TerminalServiceImpl {
                     event: Some(terminal_event::Event::TtyFileTransferApproval(approval)),
                 })
             },
-            |count| {
-                log::error!(
-                    "stream_events: unexpectedly lagged by {count} bounded OSC 5113 prompts"
-                );
-                Status::data_loss(format!(
-                    "event stream lagged by {count} OSC 5113 prompts; resubscribe required"
-                ))
+            move |count| {
+                if fail_on_lag {
+                    log::error!(
+                        "stream_events: unexpectedly lagged by {count} bounded OSC 5113 prompts"
+                    );
+                    Some(Status::data_loss(format!(
+                        "event stream lagged by {count} OSC 5113 prompts; resubscribe required"
+                    )))
+                } else {
+                    log::error!(
+                        "stream_events: legacy client lagged by {count} bounded OSC 5113 prompts; continuing stream"
+                    );
+                    None
+                }
             },
         );
         let tty_transfers = tty_transfer_snapshot.chain(tty_transfer_live);
@@ -1482,7 +1518,7 @@ impl<T, U, FMap, FErr> Stream for FailingBroadcastStream<T, U, FMap, FErr>
 where
     T: Clone + Send + 'static,
     FMap: FnMut(T) -> Option<U> + Send + 'static,
-    FErr: FnMut(u64) -> Status + Send + 'static,
+    FErr: FnMut(u64) -> Option<Status> + Send + 'static,
 {
     type Item = Result<U, Status>;
 
@@ -1502,8 +1538,10 @@ where
                     }
                 }
                 Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(count)))) => {
-                    self.failed = true;
-                    return Poll::Ready(Some(Err((self.map_lag)(count))));
+                    if let Some(status) = (self.map_lag)(count) {
+                        self.failed = true;
+                        return Poll::Ready(Some(Err(status)));
+                    }
                 }
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
@@ -1622,11 +1660,42 @@ mod tests {
 
     #[tokio::test]
     async fn stream_output_returns_data_loss_and_stops_on_broadcast_lag() {
-        let (service, session) = test_service_with_session("lag-output");
+        for (after_sequence, fail_on_lag) in [(None, true), (Some(0), false)] {
+            let (service, session) = test_service_with_session("lag-output");
+            let mut stream = service
+                .stream_output(Request::new(StreamOutputRequest {
+                    session_id: "lag-output".to_string(),
+                    after_sequence,
+                    fail_on_lag,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+
+            for i in 0..1100 {
+                session
+                    .process_output_with_timestamp(format!("chunk-{i}").into_bytes(), i)
+                    .await;
+            }
+
+            let first = stream.next().await.expect("expected lag error");
+            let status = first.expect_err("expected DATA_LOSS on lag");
+            assert_eq!(status.code(), tonic::Code::DataLoss);
+            assert!(
+                stream.next().await.is_none(),
+                "stream must terminate after DATA_LOSS rather than yielding post-lag bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_stream_output_skips_lag_and_continues() {
+        let (service, session) = test_service_with_session("legacy-lag-output");
         let mut stream = service
             .stream_output(Request::new(StreamOutputRequest {
-                session_id: "lag-output".to_string(),
+                session_id: "legacy-lag-output".to_string(),
                 after_sequence: None,
+                fail_on_lag: false,
             }))
             .await
             .unwrap()
@@ -1637,13 +1706,23 @@ mod tests {
                 .process_output_with_timestamp(format!("chunk-{i}").into_bytes(), i)
                 .await;
         }
+        session
+            .process_output_with_timestamp(b"live-after-lag".to_vec(), 2000)
+            .await;
 
-        let first = stream.next().await.expect("expected lag error");
-        let status = first.expect_err("expected DATA_LOSS on lag");
-        assert_eq!(status.code(), tonic::Code::DataLoss);
+        let mut saw_live = false;
+        while let Ok(Some(item)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+        {
+            let chunk = item.expect("legacy stream_output must not return DATA_LOSS on lag");
+            if chunk.data == b"live-after-lag" {
+                saw_live = true;
+                break;
+            }
+        }
         assert!(
-            stream.next().await.is_none(),
-            "stream must terminate after DATA_LOSS rather than yielding post-lag bytes"
+            saw_live,
+            "legacy stream_output must deliver live chunks after lag"
         );
     }
 
@@ -1682,6 +1761,7 @@ mod tests {
             .stream_output(Request::new(StreamOutputRequest {
                 session_id: "cursor-replay".to_string(),
                 after_sequence: Some(cursor),
+                fail_on_lag: true,
             }))
             .await
             .unwrap()
@@ -1713,6 +1793,7 @@ mod tests {
             .stream_output(Request::new(StreamOutputRequest {
                 session_id: "cursor-replay".to_string(),
                 after_sequence: Some(cursor),
+                fail_on_lag: true,
             }))
             .await
         {
@@ -1728,6 +1809,7 @@ mod tests {
         let mut stream = service
             .stream_events(Request::new(StreamEventsRequest {
                 session_id: "exit-isolated".to_string(),
+                fail_on_lag: true,
             }))
             .await
             .unwrap()
@@ -1754,6 +1836,7 @@ mod tests {
         let mut late_stream = service
             .stream_events(Request::new(StreamEventsRequest {
                 session_id: "exit-isolated".to_string(),
+                fail_on_lag: true,
             }))
             .await
             .unwrap()
@@ -1778,6 +1861,7 @@ mod tests {
         let mut stream = service
             .stream_events(Request::new(StreamEventsRequest {
                 session_id: "lag-events".to_string(),
+                fail_on_lag: true,
             }))
             .await
             .unwrap()
@@ -1796,6 +1880,43 @@ mod tests {
         assert!(
             stream.next().await.is_none(),
             "event stream must terminate after DATA_LOSS"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_stream_events_skips_lag_and_continues() {
+        let (service, session) = test_service_with_session("legacy-lag-events");
+        let mut stream = service
+            .stream_events(Request::new(StreamEventsRequest {
+                session_id: "legacy-lag-events".to_string(),
+                fail_on_lag: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        for _ in 0..300 {
+            session.broadcast_event(cterm_core::term::TerminalEvent::Bell);
+        }
+        session.broadcast_event(cterm_core::term::TerminalEvent::TitleChanged(
+            "ok".to_string(),
+        ));
+
+        let mut saw_title = false;
+        while let Ok(Some(item)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+        {
+            let event = item.expect("legacy stream_events must not return DATA_LOSS on lag");
+            if let Some(terminal_event::Event::TitleChanged(title)) = event.event {
+                if title.title == "ok" {
+                    saw_title = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_title,
+            "legacy stream_events must deliver subsequent events after lag"
         );
     }
 }

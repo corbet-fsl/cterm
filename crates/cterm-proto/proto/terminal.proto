@@ -435,6 +435,10 @@ message StreamOutputRequest {
   // Optional cursor from GetScreenResponse.output_sequence; when set, replay
   // retained chunks with sequence > after_sequence or fail with DATA_LOSS.
   optional uint64 after_sequence = 2;
+  // When true (or when after_sequence is set), terminate with DATA_LOSS on
+  // broadcast lag so resync-capable clients can recover cleanly. Older clients
+  // omit this field and keep the legacy skip-on-lag behavior.
+  bool fail_on_lag = 3;
 }
 
 message OutputChunk {
@@ -871,6 +875,10 @@ message ClearAlertResponse {}
 
 message StreamEventsRequest {
   string session_id = 1;
+  // When true, terminate with DATA_LOSS on broadcast lag so resubscribing
+  // clients can recover cleanly. Older clients omit this field and keep the
+  // legacy skip-on-lag behavior.
+  bool fail_on_lag = 2;
 }
 
 // ============================================================================
