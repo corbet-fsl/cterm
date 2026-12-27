@@ -3230,9 +3230,9 @@ impl Screen {
 
     /// Move cursor down, scrolling if needed
     pub fn line_feed(&mut self) {
-        if self.cursor.row + 1 >= self.scroll_region.bottom {
+        if self.cursor.row + 1 == self.scroll_region.bottom {
             self.scroll_up(1);
-        } else {
+        } else if self.cursor.row + 1 < self.height() {
             self.cursor.row += 1;
         }
         self.dirty = true;
@@ -6507,6 +6507,24 @@ mod tests {
         assert_eq!(screen.scrollback[0][0].text(), "1");
         assert_eq!(screen.grid()[0][0].text(), "2");
         assert_eq!(screen.grid()[1][0].text(), "3");
+    }
+
+    #[test]
+    fn line_feed_below_scroll_region_moves_down_without_scrolling() {
+        let mut screen = Screen::new(4, 4, ScreenConfig::default());
+        screen.put_char('a');
+        screen.set_scroll_region(0, 2);
+        screen.move_cursor(2, 0);
+
+        screen.line_feed();
+        assert_eq!(screen.cursor.row, 3);
+        assert_eq!(screen.grid()[0].text(), "a");
+        assert!(screen.scrollback().is_empty());
+
+        screen.line_feed();
+        assert_eq!(screen.cursor.row, 3);
+        assert_eq!(screen.grid()[0].text(), "a");
+        assert!(screen.scrollback().is_empty());
     }
 
     #[test]

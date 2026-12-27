@@ -4058,6 +4058,23 @@ mod tests {
     }
 
     #[test]
+    fn test_kitty_text_sizing_below_scroll_region_does_not_hang() {
+        let mut screen = Screen::new(4, 4, ScreenConfig::default());
+        let mut parser = Parser::new();
+        parser.parse(&mut screen, b"top\x1b[3;1H\x1b]66;s=2:w=2;A\x07\x1b[1;2r\x1b[4;1Hx");
+
+        assert_eq!(screen.grid().row(0).unwrap().text(), "top");
+        assert!(screen.scrollback().is_empty());
+        assert_eq!(screen.cursor.row, 3);
+        assert!(screen
+            .get_cell(3, 0)
+            .unwrap()
+            .multicell
+            .as_ref()
+            .is_some_and(|m| m.row_offset == 1));
+    }
+
+    #[test]
     fn test_cursor_blink_sources_match_foot() {
         let mut screen = make_screen();
         screen.configure_cursor(CursorStyle::Bar, false);

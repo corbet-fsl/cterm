@@ -10,6 +10,8 @@ is omitted for readability.
 ## [Unreleased]
 
 ### Fixed
+- `line_feed` below the scroll region no longer scrolls the region above, and
+  OSC 66 multicell cursor advancement no longer hangs when it cannot move down.
 - Find no longer crashes on a query starting with a non-ASCII character,
   regular expressions matching nothing (`x*`) no longer count empty
   matches, highlights stay on their text when a full scrollback drops old

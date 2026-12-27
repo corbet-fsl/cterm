@@ -145,8 +145,14 @@ impl Screen {
                     .is_some_and(|multicell| multicell.row_offset > 0)
             });
             if self.modes.auto_wrap || tail_intersects_lower_row {
+                let prev_row = self.cursor.row;
+                let at_scroll_bottom = prev_row + 1 == self.scroll_region.bottom
+                    && self.scroll_region.top < self.scroll_region.bottom;
                 self.carriage_return();
                 self.line_feed();
+                if self.cursor.row == prev_row && !at_scroll_bottom {
+                    return false;
+                }
                 if let Some(row) = self.grid.row_mut(self.cursor.row) {
                     row.wrapped = true;
                 }
