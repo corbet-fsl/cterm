@@ -57,7 +57,9 @@ impl PtyReader {
 
                     // Process the data through the terminal and atomically
                     // record + broadcast the raw output chunk under the lock.
-                    let events = session.process_output_with_timestamp(data, timestamp_ms).await;
+                    let events = session
+                        .process_output_with_timestamp(data, timestamp_ms)
+                        .await;
 
                     // Broadcast events; set alerted state on bell
                     for event in &events {

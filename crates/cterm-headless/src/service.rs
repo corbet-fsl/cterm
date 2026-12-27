@@ -573,14 +573,15 @@ impl TerminalService for TerminalServiceImpl {
             .get_session(&req.session_id)
             .map_err(Status::from)?;
 
-        let (replay, rx) = session
-            .subscribe_output_after(req.after_sequence)
-            .map_err(|missed| {
-                Status::data_loss(format!(
-                    "output cursor lagged by {missed} chunks for session {}; resync required",
-                    req.session_id
-                ))
-            })?;
+        let (replay, rx) =
+            session
+                .subscribe_output_after(req.after_sequence)
+                .map_err(|missed| {
+                    Status::data_loss(format!(
+                        "output cursor lagged by {missed} chunks for session {}; resync required",
+                        req.session_id
+                    ))
+                })?;
 
         session.attach();
 
@@ -808,9 +809,9 @@ impl TerminalService for TerminalServiceImpl {
                 if let Some(exit_code) = exit_code {
                     return Some((
                         Ok(TerminalEvent {
-                            event: Some(terminal_event::Event::ProcessExited(
-                                ProcessExitedEvent { exit_code },
-                            )),
+                            event: Some(terminal_event::Event::ProcessExited(ProcessExitedEvent {
+                                exit_code,
+                            })),
                         }),
                         (rx, true),
                     ));
@@ -876,7 +877,10 @@ impl TerminalService for TerminalServiceImpl {
         let tty_transfers = tty_transfer_snapshot.chain(tty_transfer_live);
 
         let stream = StopOnErrStream::new(Box::pin(
-            events.merge(exit_stream).merge(prompts).merge(tty_transfers),
+            events
+                .merge(exit_stream)
+                .merge(prompts)
+                .merge(tty_transfers),
         ));
         Ok(Response::new(Box::pin(stream)))
     }
@@ -1609,11 +1613,8 @@ mod tests {
 
     fn test_service_with_session(id: &str) -> (TerminalServiceImpl, Arc<SessionState>) {
         let manager = Arc::new(SessionManager::new());
-        let session = SessionState::new_ssh_connecting(
-            id.to_string(),
-            cterm_core::PtySize::default(),
-            100,
-        );
+        let session =
+            SessionState::new_ssh_connecting(id.to_string(), cterm_core::PtySize::default(), 100);
         manager.insert_test_session(Arc::clone(&session));
         let service = TerminalServiceImpl::new(manager, Arc::new(Notify::new()));
         (service, session)
