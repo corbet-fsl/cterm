@@ -2066,4 +2066,21 @@ mod tests {
         assert_eq!(policy.min_duration, std::time::Duration::from_secs(10));
         assert!(!policy.only_when_unfocused);
     }
+
+    #[test]
+    fn test_partial_font_config_uses_defaults() {
+        let parsed: Config = toml::from_str(
+            r#"
+[appearance.font]
+family = "Adwaita Mono"
+size = 13
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.appearance.font.family, "Adwaita Mono");
+        assert_eq!(parsed.appearance.font.size, 13.0);
+        assert!(parsed.appearance.font.ligatures);
+        assert_eq!(parsed.appearance.font.line_height, 1.0);
+        assert_eq!(parsed.appearance.font.letter_spacing, 0.0);
+    }
 }

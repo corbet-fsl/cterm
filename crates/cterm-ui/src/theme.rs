@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Complete terminal theme
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Theme {
     /// Theme name
     pub name: String,
@@ -218,6 +219,7 @@ impl Theme {
 
 /// UI element colors
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiColors {
     /// Tab bar background
     pub tab_bar_background: Rgb,
@@ -267,8 +269,15 @@ impl UiColors {
     }
 }
 
+impl Default for UiColors {
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
 /// Cursor appearance
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CursorTheme {
     /// Cursor color
     pub color: Rgb,
@@ -287,6 +296,7 @@ impl Default for CursorTheme {
 
 /// Font configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FontConfig {
     /// Font family name
     pub family: String,
