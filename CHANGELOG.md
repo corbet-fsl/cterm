@@ -21,6 +21,10 @@ is omitted for readability.
   abandoned temp files on drop.
 - `line_feed` below the scroll region no longer scrolls the region above, and
   OSC 66 multicell cursor advancement no longer hangs when it cannot move down.
+- GTK: drop the tab registry borrow before calling `grab_focus()` on tab
+  clicks, focus restore, window present, and reconnected pane tabs so the
+  synchronous `notify::has-focus` callback can activate the pane and sync
+  its title.
 - GTK: terminal bell events (`\x07`) no longer deadlock the main thread by
   re-locking the non-reentrant terminal mutex inside `setup_daemon_reader`;
   bell and title callbacks are now deferred until after the lock is released.

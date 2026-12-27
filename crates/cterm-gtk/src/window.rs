@@ -2526,12 +2526,7 @@ impl CtermWindow {
         let notebook = self.notebook.clone();
         let tabs = Rc::clone(&self.tabs);
         glib::idle_add_local_once(move || {
-            if let Some(page_idx) = notebook.current_page() {
-                let tabs_ref = tabs.borrow();
-                if let Some(tab) = tabs_ref.get(page_idx as usize) {
-                    tab.terminal.widget().grab_focus();
-                }
-            }
+            focus_current_terminal(&notebook, &tabs);
         });
     }
 
@@ -3102,57 +3097,55 @@ impl CtermWindow {
 
             if !terminal_has_focus {
                 // Focus is not on terminal - restore it and forward the key
-                if let Some(page_idx) = notebook.current_page() {
-                    let tabs_ref = tabs.borrow();
-                    if let Some(tab) = tabs_ref.get(page_idx as usize) {
-                        // Grab focus
-                        tab.terminal.widget().grab_focus();
+                if let Some(terminal) = current_terminal(&notebook, &tabs) {
+                    // Grab focus after dropping the tabs borrow so the
+                    // synchronous `notify::has-focus` callback can borrow_mut.
+                    terminal.widget().grab_focus();
 
-                        // Forward the key to the terminal
-                        let has_ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-                        let has_alt = state.contains(gdk::ModifierType::ALT_MASK);
-                        let has_shift = state.contains(gdk::ModifierType::SHIFT_MASK)
-                            || keyval.to_unicode().is_some_and(|c| c.is_uppercase());
+                    // Forward the key to the terminal
+                    let has_ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+                    let has_alt = state.contains(gdk::ModifierType::ALT_MASK);
+                    let has_shift = state.contains(gdk::ModifierType::SHIFT_MASK)
+                        || keyval.to_unicode().is_some_and(|c| c.is_uppercase());
 
-                        // Don't forward Ctrl+Shift combinations - those are
-                        // shortcuts handled by the key_controller.
-                        if has_ctrl && has_shift {
-                            return glib::Propagation::Proceed;
-                        }
+                    // Don't forward Ctrl+Shift combinations - those are
+                    // shortcuts handled by the key_controller.
+                    if has_ctrl && has_shift {
+                        return glib::Propagation::Proceed;
+                    }
 
-                        if let Some(c) = keyval.to_unicode() {
-                            if has_ctrl && !has_alt {
-                                // Ctrl+key - convert to control character
-                                let ctrl_char = match c.to_ascii_lowercase() {
-                                    'a'..='z' => {
-                                        Some((c.to_ascii_lowercase() as u8 - b'a' + 1) as char)
-                                    }
-                                    '[' | '3' => Some('\x1b'), // Escape
-                                    '\\' | '4' => Some('\x1c'),
-                                    ']' | '5' => Some('\x1d'),
-                                    '^' | '6' => Some('\x1e'),
-                                    '_' | '7' => Some('\x1f'),
-                                    '@' | '2' => Some('\x00'),
-                                    _ => None,
-                                };
-                                if let Some(ctrl) = ctrl_char {
-                                    tab.terminal.write_str(&ctrl.to_string());
-                                    tab.terminal.widget().queue_draw();
-                                    return glib::Propagation::Stop;
+                    if let Some(c) = keyval.to_unicode() {
+                        if has_ctrl && !has_alt {
+                            // Ctrl+key - convert to control character
+                            let ctrl_char = match c.to_ascii_lowercase() {
+                                'a'..='z' => {
+                                    Some((c.to_ascii_lowercase() as u8 - b'a' + 1) as char)
                                 }
-                            } else if !has_ctrl && !has_alt {
-                                // Simple character - write directly
-                                let mut s = [0u8; 4];
-                                let s = c.encode_utf8(&mut s);
-                                tab.terminal.write_str(s);
-                                tab.terminal.widget().queue_draw();
+                                '[' | '3' => Some('\x1b'), // Escape
+                                '\\' | '4' => Some('\x1c'),
+                                ']' | '5' => Some('\x1d'),
+                                '^' | '6' => Some('\x1e'),
+                                '_' | '7' => Some('\x1f'),
+                                '@' | '2' => Some('\x00'),
+                                _ => None,
+                            };
+                            if let Some(ctrl) = ctrl_char {
+                                terminal.write_str(&ctrl.to_string());
+                                terminal.widget().queue_draw();
                                 return glib::Propagation::Stop;
                             }
+                        } else if !has_ctrl && !has_alt {
+                            // Simple character - write directly
+                            let mut s = [0u8; 4];
+                            let s = c.encode_utf8(&mut s);
+                            terminal.write_str(s);
+                            terminal.widget().queue_draw();
+                            return glib::Propagation::Stop;
                         }
-
-                        // For special keys or Alt combinations, let the terminal's
-                        // key handler process it. Focus is now on the terminal.
                     }
+
+                    // For special keys or Alt combinations, let the terminal's
+                    // key handler process it. Focus is now on the terminal.
                 }
             }
 
@@ -3734,8 +3727,9 @@ impl CtermWindow {
         self.tab_bar.update_visibility();
         self.notebook.set_current_page(Some(page_num));
         self.tab_bar.set_active(tab_id);
-        if let Some(tab) = self.tabs.borrow().last() {
-            tab.terminal.widget().grab_focus();
+        let terminal = self.tabs.borrow().last().map(|tab| Rc::clone(&tab.terminal));
+        if let Some(terminal) = terminal {
+            terminal.widget().grab_focus();
         }
         true
     }
@@ -3841,13 +3835,18 @@ fn setup_tab_callbacks(
     let tabs_click = Rc::clone(tabs);
     let tab_bar_click = tab_bar.clone();
     tab_bar.set_on_click(tab_id, move || {
-        let tabs = tabs_click.borrow();
-        if let Some(idx) = tabs.iter().position(|t| t.id == tab_id) {
+        let clicked = {
+            let tabs = tabs_click.borrow();
+            tabs.iter()
+                .position(|t| t.id == tab_id)
+                .map(|idx| (idx, Rc::clone(&tabs[idx].terminal)))
+        };
+        if let Some((idx, terminal)) = clicked {
             notebook_click.set_current_page(Some(idx as u32));
             tab_bar_click.set_active(tab_id);
             tab_bar_click.clear_bell(tab_id);
-            tabs[idx].terminal.clear_alert();
-            tabs[idx].terminal.widget().grab_focus();
+            terminal.clear_alert();
+            terminal.widget().grab_focus();
         }
     });
 
