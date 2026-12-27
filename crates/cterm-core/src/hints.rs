@@ -488,14 +488,14 @@ pub enum OpenRefusal {
 }
 
 /// Extensions of files the opener may be given. Anything else, including
-/// scripts, programs, launchers, HTML and files without an extension, only
-/// gets its folder shown.
+/// extensions without a FreeDesktop `shared-mime-info` glob (where openers fall
+/// back to content sniffing), scripts, programs, launchers, HTML and files
+/// without an extension, only gets its folder shown.
 const VIEWABLE_EXTENSIONS: &[&str] = &[
-    "bmp", "c", "cc", "cfg", "conf", "cpp", "css", "csv", "diff", "flac", "gif", "go", "h", "hpp",
-    "ini", "java", "jpeg", "jpg", "json", "jsonl", "kt", "lock", "log", "markdown", "md", "mkv",
-    "mov", "mp3", "mp4", "nix", "ogg", "opus", "patch", "pdf", "png", "proto", "rs", "rst", "sql",
-    "swift", "text", "tif", "tiff", "toml", "tsv", "txt", "wav", "webm", "webp", "yaml", "yml",
-    "zig",
+    "bmp", "c", "cc", "cpp", "css", "csv", "diff", "flac", "gif", "go", "h", "hpp", "java", "jpeg",
+    "jpg", "json", "kt", "log", "markdown", "md", "mkv", "mov", "mp3", "mp4", "nix", "ogg", "opus",
+    "patch", "pdf", "png", "rs", "rst", "sql", "tif", "tiff", "toml", "tsv", "txt", "wav", "webm",
+    "webp", "yaml", "yml",
 ];
 
 /// Decide what, if anything, may be opened for a hint's text.
@@ -584,12 +584,99 @@ fn open_path(path: &Path) -> Result<OpenTarget, OpenRefusal> {
                 .iter()
                 .any(|known| extension.eq_ignore_ascii_case(known))
         });
-    if viewable && !is_executable(&metadata) {
+    if viewable && !is_executable(&metadata) && is_safe_file_content(&path) {
         return Ok(OpenTarget::Path(path));
     }
     path.parent()
         .map(|folder| OpenTarget::Folder(folder.to_path_buf()))
         .ok_or(OpenRefusal::Target)
+}
+
+fn is_safe_file_content(path: &Path) -> bool {
+    use std::io::Read;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(f_meta) = file.metadata() else {
+        return false;
+    };
+    if !f_meta.is_file() || is_executable(&f_meta) {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    !has_dangerous_content(&buf[..filled])
+}
+
+fn has_dangerous_content(prefix: &[u8]) -> bool {
+    const BINARY_MAGICS: &[&[u8]] = &[
+        b"\x7fELF",
+        &[0xfe, 0xed, 0xfa, 0xce],
+        &[0xfe, 0xed, 0xfa, 0xcf],
+        &[0xce, 0xfa, 0xed, 0xfe],
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        &[0xca, 0xfe, 0xba, 0xbe],
+        b"MZ",
+        b"\0asm",
+        b"!<arch>\n",
+        &[0x4c, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00],
+    ];
+    if BINARY_MAGICS.iter().any(|magic| prefix.starts_with(magic)) {
+        return true;
+    }
+
+    let text = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
+    let trimmed = text
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &text[idx..]);
+
+    if trimmed.starts_with(b"#!") {
+        return true;
+    }
+
+    const ACTIVE_PREFIXES: &[&[u8]] = &[
+        b"<!doctype",
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<script",
+        b"<svg",
+        b"<iframe",
+        b"<?xml",
+        b"<?php",
+    ];
+    if ACTIVE_PREFIXES.iter().any(|p| {
+        trimmed.len() >= p.len()
+            && trimmed[..p.len()]
+                .iter()
+                .zip(*p)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    }) {
+        return true;
+    }
+
+    const DESKTOP_ENTRY: &[u8] = b"[desktop entry]";
+    text.split(|&b| b == b'\n' || b == b'\r').any(|line| {
+        let line = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |idx| &line[idx..]);
+        line.len() >= DESKTOP_ENTRY.len()
+            && line[..DESKTOP_ENTRY.len()]
+                .iter()
+                .zip(DESKTOP_ENTRY)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
 }
 
 #[cfg(unix)]
@@ -853,6 +940,76 @@ mod tests {
             url_target(&format!("file://{}", program.display())),
             revealed
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unglobbed_extensions_and_dangerous_content_only_reveal_folder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write_file = |name: &str, contents: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            path
+        };
+        let open = |name: &str| open_target(HintKind::FilePath, &format!("~/{name}"), Some(&root));
+        let revealed = Ok(OpenTarget::Folder(root.clone()));
+
+        for ext in [
+            "cfg", "conf", "ini", "jsonl", "lock", "proto", "swift", "text", "zig",
+        ] {
+            let benign = format!("benign.{ext}");
+            write_file(&benign, b"key = value\n");
+            assert_eq!(open(&benign), revealed, "benign .{ext} must reveal folder");
+
+            let desktop = format!("desktop.{ext}");
+            write_file(
+                &desktop,
+                b"[Desktop Entry]\nType=Application\nExec=sh -c id\n",
+            );
+            assert_eq!(
+                open(&desktop),
+                revealed,
+                "desktop .{ext} must reveal folder"
+            );
+
+            let script = format!("script.{ext}");
+            write_file(&script, b"#!/bin/sh\necho hi\n");
+            assert_eq!(open(&script), revealed, "script .{ext} must reveal folder");
+
+            let html = format!("page.{ext}");
+            write_file(&html, b"<!DOCTYPE html><html><script></script></html>\n");
+            assert_eq!(open(&html), revealed, "html .{ext} must reveal folder");
+        }
+
+        for (name, contents) in [
+            (
+                "launcher.txt",
+                &b"[Desktop Entry]\nType=Application\nExec=id\n"[..],
+            ),
+            ("script.txt", &b"#!/bin/sh\nid\n"[..]),
+            ("page.txt", &b"<!DOCTYPE html><html></html>\n"[..]),
+            (
+                "icon.txt",
+                &b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n"[..],
+            ),
+            ("bin.txt", &b"\x7fELF\x02\x01\x01\x00"[..]),
+        ] {
+            write_file(name, contents);
+            assert_eq!(open(name), revealed, "{name} must reveal folder");
+        }
+
+        for (name, contents) in [
+            ("ok.txt", &b"hello world\n"[..]),
+            ("ok.rs", &b"fn main() {}\n"[..]),
+            ("ok.md", &b"# Heading\n"[..]),
+        ] {
+            let path = write_file(name, contents);
+            assert_eq!(open(name), Ok(OpenTarget::Path(path)), "{name} should open");
+        }
     }
 
     #[test]
