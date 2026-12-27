@@ -393,6 +393,17 @@ impl Parser {
         result: crate::streaming_file::StreamingFileResult,
         screen: &mut Screen,
     ) {
+        if result.total_bytes > crate::streaming_file::MAX_INLINE_IMAGE_BYTES
+            || result.data.size() > crate::streaming_file::MAX_INLINE_IMAGE_BYTES
+        {
+            log::warn!(
+                "Dropping oversized OSC 1337 inline image ({} bytes exceeds {} byte limit)",
+                result.total_bytes.max(result.data.size()),
+                crate::streaming_file::MAX_INLINE_IMAGE_BYTES
+            );
+            return;
+        }
+
         // Get the image data
         let data = match result.data.take() {
             Ok(d) => d,

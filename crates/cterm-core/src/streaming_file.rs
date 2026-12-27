@@ -13,6 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Threshold for switching from memory buffer to temp file (1 MB)
 const MEMORY_THRESHOLD: usize = 1024 * 1024;
 
+/// Maximum decoded bytes allowed for an OSC 1337 inline image (64 MiB).
+pub const MAX_INLINE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum decoded bytes allowed for a streaming OSC 1337 file transfer (256 MiB).
+pub const MAX_STREAMING_FILE_BYTES: usize = 256 * 1024 * 1024;
+
 /// Base64 decode chunk size (must be multiple of 4 for base64)
 const BASE64_CHUNK_SIZE: usize = 4096;
 
@@ -48,6 +54,10 @@ pub struct StreamingFileReceiver {
     storage: StorageState,
     /// Total decoded bytes received
     total_bytes: usize,
+    /// Maximum decoded bytes allowed for this transfer
+    max_bytes: usize,
+    /// Whether the receiver stopped because `max_bytes` was exceeded
+    size_limit_exceeded: bool,
     /// Whether we've encountered an error
     error: Option<String>,
 }
@@ -55,16 +65,40 @@ pub struct StreamingFileReceiver {
 impl StreamingFileReceiver {
     /// Create a new streaming file receiver with parsed parameters
     pub fn new(params: Iterm2FileParams) -> Self {
+        let max_bytes = if params.inline {
+            MAX_INLINE_IMAGE_BYTES
+        } else {
+            MAX_STREAMING_FILE_BYTES
+        };
+        Self::new_with_limit(params, max_bytes)
+    }
+
+    fn new_with_limit(params: Iterm2FileParams, max_bytes: usize) -> Self {
         // Pre-allocate memory based on expected size if known
-        let initial_capacity = params.size.map(|s| s.min(MEMORY_THRESHOLD)).unwrap_or(8192);
+        let initial_capacity = params
+            .size
+            .map(|s| s.min(MEMORY_THRESHOLD).min(max_bytes))
+            .unwrap_or(8192);
 
         Self {
             params,
             base64_buffer: Vec::with_capacity(BASE64_CHUNK_SIZE),
             storage: StorageState::Memory(Vec::with_capacity(initial_capacity)),
             total_bytes: 0,
+            max_bytes,
+            size_limit_exceeded: false,
             error: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_bytes(params: Iterm2FileParams, max_bytes: usize) -> Self {
+        Self::new_with_limit(params, max_bytes)
+    }
+
+    /// Return true if receiving aborted because the maximum transfer size was exceeded.
+    pub fn is_size_limit_exceeded(&self) -> bool {
+        self.size_limit_exceeded
     }
 
     /// Get the file parameters
@@ -167,7 +201,19 @@ impl StreamingFileReceiver {
 
     /// Write decoded bytes to storage, spilling to disk if needed
     fn write_decoded(&mut self, data: &[u8]) -> bool {
-        self.total_bytes += data.len();
+        let Some(new_total) = self
+            .total_bytes
+            .checked_add(data.len())
+            .filter(|&n| n <= self.max_bytes)
+        else {
+            self.size_limit_exceeded = true;
+            self.error = Some(format!(
+                "File transfer exceeds maximum size of {} bytes",
+                self.max_bytes
+            ));
+            return false;
+        };
+        self.total_bytes = new_total;
 
         // Check if we need to spill from memory to disk
         let should_spill = match &self.storage {
@@ -245,7 +291,11 @@ impl StreamingFileReceiver {
     /// Finish receiving the file and get the result
     ///
     /// Returns the file parameters, data (memory or temp file path), and total size.
-    pub fn finish(mut self) -> Result<StreamingFileResult, String> {
+    pub fn finish(self) -> Result<StreamingFileResult, String> {
+        self.finish_internal().map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn finish_internal(mut self) -> Result<StreamingFileResult, (String, bool)> {
         // Decode any remaining base64 data
         if !self.base64_buffer.is_empty() {
             // Pad with '=' if needed for final chunk
@@ -253,15 +303,17 @@ impl StreamingFileReceiver {
                 self.base64_buffer.push(b'=');
             }
             if !self.decode_chunk() {
-                return Err(self
-                    .error
-                    .take()
-                    .unwrap_or_else(|| "Unknown error".to_string()));
+                return Err((
+                    self.error
+                        .take()
+                        .unwrap_or_else(|| "Unknown error".to_string()),
+                    self.size_limit_exceeded,
+                ));
             }
         }
 
         if let Some(error) = self.error.take() {
-            return Err(error);
+            return Err((error, self.size_limit_exceeded));
         }
 
         let storage = std::mem::replace(&mut self.storage, StorageState::Memory(Vec::new()));
@@ -276,7 +328,7 @@ impl StreamingFileReceiver {
                 if let Err(e) = writer.flush() {
                     drop(writer);
                     let _ = std::fs::remove_file(path);
-                    return Err(format!("Failed to flush temp file: {}", e));
+                    return Err((format!("Failed to flush temp file: {}", e), false));
                 }
                 drop(writer);
                 StreamingFileData::TempFile { path, size }
@@ -298,7 +350,9 @@ impl StreamingFileReceiver {
 
 impl Drop for StreamingFileReceiver {
     fn drop(&mut self) {
-        if let StorageState::File { path, .. } = &self.storage {
+        let storage = std::mem::replace(&mut self.storage, StorageState::Memory(Vec::new()));
+        if let StorageState::File { path, writer, .. } = storage {
+            drop(writer);
             let _ = std::fs::remove_file(path);
         }
     }
@@ -363,15 +417,27 @@ impl StreamingFileData {
     ///
     /// For memory data, returns the data directly.
     /// For temp files, reads the file into memory and deletes the temp file.
-    pub fn take(self) -> io::Result<Vec<u8>> {
-        match self {
-            StreamingFileData::Memory(data) => Ok(data),
-            StreamingFileData::TempFile { ref path, .. } => {
-                let data = std::fs::read(path)?;
+    pub fn take(mut self) -> io::Result<Vec<u8>> {
+        match &mut self {
+            StreamingFileData::Memory(data) => Ok(std::mem::take(data)),
+            StreamingFileData::TempFile { path, .. } => {
+                let path = std::mem::take(path);
+                let result = std::fs::read(&path);
                 // Delete temp file after reading
-                let _ = std::fs::remove_file(path);
-                Ok(data)
+                let _ = std::fs::remove_file(&path);
+                result
             }
+        }
+    }
+
+    /// Transfer ownership of the underlying storage without deleting any temp file.
+    ///
+    /// Returns `Ok(bytes)` for in-memory data or `Err((path, size))` for a temp
+    /// file whose cleanup becomes the caller's responsibility.
+    pub fn into_memory_or_temp_file(mut self) -> Result<Vec<u8>, (PathBuf, usize)> {
+        match &mut self {
+            StreamingFileData::Memory(data) => Ok(std::mem::take(data)),
+            StreamingFileData::TempFile { path, size } => Err((std::mem::take(path), *size)),
         }
     }
 
@@ -394,6 +460,16 @@ impl StreamingFileData {
     /// Check if data is in memory
     pub fn is_memory(&self) -> bool {
         matches!(self, StreamingFileData::Memory(_))
+    }
+}
+
+impl Drop for StreamingFileData {
+    fn drop(&mut self) {
+        if let StreamingFileData::TempFile { path, .. } = self {
+            if !path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -480,5 +556,39 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         result.data.take().unwrap();
+    }
+
+    #[test]
+    fn dropped_temp_file_data_removes_file_from_disk() {
+        let mut receiver = StreamingFileReceiver::new(Iterm2FileParams::default());
+        receiver.spill_to_disk(b"abandon", b"ed").unwrap();
+        let result = receiver.finish().unwrap();
+        let path = result.data.temp_path().unwrap().clone();
+        assert!(path.exists());
+
+        drop(result);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn into_memory_or_temp_file_transfers_temp_file_without_deleting() {
+        let mut receiver = StreamingFileReceiver::new(Iterm2FileParams::default());
+        receiver.spill_to_disk(b"handoff", b" data").unwrap();
+        let result = receiver.finish().unwrap();
+        let expected_path = result.data.temp_path().unwrap().clone();
+
+        let (path, size) = result.data.into_memory_or_temp_file().unwrap_err();
+        assert_eq!(path, expected_path);
+        assert_eq!(size, 12);
+        assert!(path.exists());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn streaming_receiver_rejects_payloads_exceeding_max_bytes() {
+        let mut receiver = StreamingFileReceiver::with_max_bytes(Iterm2FileParams::default(), 8);
+        assert!(receiver.put_bytes(b"QUFBQUFBQUFBQUFB"));
+        let err = receiver.finish_internal().unwrap_err();
+        assert!(err.1);
     }
 }

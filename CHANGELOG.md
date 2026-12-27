@@ -10,6 +10,10 @@ is omitted for readability.
 ## [Unreleased]
 
 ### Fixed
+- `Screen::images` now enforces entry and unique-byte quotas and clears visible
+  images on `CSI 2 J`; OSC 1337 streaming transfers enforce size caps (and
+  reject oversized `inline=1` payloads before reading into memory) and remove
+  abandoned temp files on drop.
 - `line_feed` below the scroll region no longer scrolls the region above, and
   OSC 66 multicell cursor advancement no longer hangs when it cannot move down.
 - Find no longer crashes on a query starting with a non-ASCII character,

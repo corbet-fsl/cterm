@@ -450,6 +450,15 @@ impl ColorQuery {
     }
 }
 
+/// Maximum number of images retained simultaneously on a screen.
+pub const MAX_SCREEN_IMAGES: usize = 1024;
+
+/// Maximum unique backing bytes retained simultaneously in `Screen::images` (320 MiB).
+pub const MAX_SCREEN_IMAGE_BYTES: usize = 320 * 1024 * 1024;
+
+/// Maximum queued OSC 1337 file transfers awaiting frontend consumption.
+const MAX_PENDING_FILE_TRANSFERS: usize = 16;
+
 /// Maximum Kitty OSC 21 fields accepted from one escape sequence.
 ///
 /// A single sequence may legally combine many set/query operations; the cap
@@ -2643,6 +2652,9 @@ impl Screen {
 
     /// Queue a file transfer operation (from OSC 1337 with inline=0)
     pub fn queue_file_transfer(&mut self, name: Option<String>, data: Vec<u8>) {
+        if self.pending_file_transfers.len() >= MAX_PENDING_FILE_TRANSFERS {
+            self.pending_file_transfers.remove(0);
+        }
         let id = self.next_file_transfer_id;
         self.next_file_transfer_id += 1;
         self.pending_file_transfers
@@ -2654,6 +2666,9 @@ impl Screen {
         &mut self,
         result: crate::streaming_file::StreamingFileResult,
     ) {
+        if self.pending_file_transfers.len() >= MAX_PENDING_FILE_TRANSFERS {
+            self.pending_file_transfers.remove(0);
+        }
         let id = self.next_file_transfer_id;
         self.next_file_transfer_id += 1;
         self.pending_file_transfers
@@ -3528,6 +3543,8 @@ impl Screen {
             ClearMode::All => {
                 self.extra_cursors.clear_positions();
                 self.grid.clear();
+                let visible_top = self.scrollback.len();
+                self.images.retain(|_, image| image.line < visible_top);
             }
             ClearMode::Scrollback => {
                 self.extra_cursors.clear_positions();
@@ -3565,8 +3582,6 @@ impl Screen {
                 self.scroll_region = saved_region;
             }
         }
-        let visible_top = self.scrollback.len();
-        self.images.retain(|_, image| image.line < visible_top);
         self.clear(ClearMode::All);
     }
 
@@ -4605,6 +4620,15 @@ impl Screen {
         cell_rows: usize,
         pixels: DecodedRgbaImage,
     ) -> u64 {
+        if pixels.data.len() > MAX_SCREEN_IMAGE_BYTES {
+            log::warn!(
+                "Dropping oversized screen image ({} bytes exceeds {} byte limit)",
+                pixels.data.len(),
+                MAX_SCREEN_IMAGE_BYTES
+            );
+            return 0;
+        }
+
         let id = self.next_image_id;
         self.next_image_id += 1;
 
@@ -4622,8 +4646,60 @@ impl Screen {
         };
 
         self.images.insert(id, image);
+        self.enforce_image_quota(Some(id));
         self.dirty = true;
         id
+    }
+
+    fn total_image_bytes(&self) -> usize {
+        let mut seen = HashSet::with_capacity(self.images.len());
+        let mut total = 0usize;
+        for image in self.images.values() {
+            if seen.insert(Arc::as_ptr(&image.data) as usize) {
+                total = total.saturating_add(image.data.len());
+            }
+        }
+        total
+    }
+
+    fn enforce_image_quota(&mut self, protected_id: Option<u64>) {
+        self.enforce_image_quota_with_limits(
+            protected_id,
+            MAX_SCREEN_IMAGES,
+            MAX_SCREEN_IMAGE_BYTES,
+        );
+    }
+
+    fn enforce_image_quota_with_limits(
+        &mut self,
+        protected_id: Option<u64>,
+        max_images: usize,
+        max_bytes: usize,
+    ) {
+        if self.images.len() <= max_images && self.total_image_bytes() <= max_bytes {
+            return;
+        }
+
+        let mut evict_order: Vec<u64> = self
+            .images
+            .keys()
+            .copied()
+            .filter(|&id| Some(id) != protected_id)
+            .collect();
+        evict_order.sort_unstable();
+
+        for id in evict_order {
+            if self.images.len() <= max_images && self.total_image_bytes() <= max_bytes {
+                break;
+            }
+            self.images.remove(&id);
+        }
+
+        if let Some(id) = protected_id {
+            if self.total_image_bytes() > max_bytes {
+                self.images.remove(&id);
+            }
+        }
     }
 
     /// Clear grid cells that will be covered by an image
@@ -4730,8 +4806,17 @@ impl Screen {
         let mut largest_id = 0;
         for image in images {
             largest_id = largest_id.max(image.id);
+            if image.data.len() > MAX_SCREEN_IMAGE_BYTES {
+                log::warn!(
+                    "Skipping oversized restored screen image ({} bytes exceeds {} byte limit)",
+                    image.data.len(),
+                    MAX_SCREEN_IMAGE_BYTES
+                );
+                continue;
+            }
             self.images.insert(image.id, image);
         }
+        self.enforce_image_quota(None);
         self.next_image_id = largest_id.saturating_add(1).max(1);
         self.dirty = true;
     }
@@ -4788,6 +4873,14 @@ impl Screen {
 
     /// Replace only the decoded pixels for an existing protocol placement.
     pub(crate) fn update_rgba_image(&mut self, id: u64, pixels: DecodedRgbaImage) -> bool {
+        if pixels.data.len() > MAX_SCREEN_IMAGE_BYTES {
+            log::warn!(
+                "Dropping oversized screen image update ({} bytes exceeds {} byte limit)",
+                pixels.data.len(),
+                MAX_SCREEN_IMAGE_BYTES
+            );
+            return false;
+        }
         let Some(image) = self.images.get_mut(&id) else {
             return false;
         };
@@ -4796,6 +4889,7 @@ impl Screen {
         image.pixel_height = pixels.height;
         image.z_index = pixels.z_index;
         image.protocol_image_id = pixels.protocol_image_id;
+        self.enforce_image_quota(Some(id));
         self.dirty = true;
         true
     }
@@ -4810,6 +4904,14 @@ impl Screen {
         cell_rows: usize,
         pixels: DecodedRgbaImage,
     ) -> bool {
+        if pixels.data.len() > MAX_SCREEN_IMAGE_BYTES {
+            log::warn!(
+                "Dropping oversized screen image update ({} bytes exceeds {} byte limit)",
+                pixels.data.len(),
+                MAX_SCREEN_IMAGE_BYTES
+            );
+            return false;
+        }
         let Some(image) = self.images.get_mut(&id) else {
             return false;
         };
@@ -4822,6 +4924,7 @@ impl Screen {
         image.pixel_height = pixels.height;
         image.z_index = pixels.z_index;
         image.protocol_image_id = pixels.protocol_image_id;
+        self.enforce_image_quota(Some(id));
         self.dirty = true;
         true
     }
@@ -6232,6 +6335,69 @@ mod tests {
 
         let ids: Vec<_> = screen.images().iter().map(|image| image.id).collect();
         assert_eq!(ids, vec![7, 8]);
+    }
+
+    #[test]
+    fn clear_all_removes_visible_images_and_preserves_scrollback_images() {
+        let mut screen = Screen::new(10, 2, ScreenConfig::default());
+        let image = || SixelImage {
+            data: vec![255, 0, 0, 255],
+            width: 1,
+            height: 1,
+        };
+
+        screen.add_image_with_size(0, 0, 1, 1, image());
+        screen.cursor.row = 1;
+        screen.line_feed();
+        screen.add_image_with_size(1, 0, 1, 1, image());
+        assert_eq!(screen.images().len(), 2);
+
+        screen.clear(ClearMode::All);
+
+        let ids: Vec<_> = screen.images().iter().map(|image| image.id).collect();
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn screen_images_enforce_count_and_byte_quotas() {
+        let mut screen = Screen::new(10, 2, ScreenConfig::default());
+        let small = || SixelImage {
+            data: vec![0, 0, 0, 255],
+            width: 1,
+            height: 1,
+        };
+
+        for _ in 0..MAX_SCREEN_IMAGES + 5 {
+            screen.add_image_with_size(0, 0, 1, 1, small());
+        }
+        assert_eq!(screen.images().len(), MAX_SCREEN_IMAGES);
+        assert!(screen.image_by_id(1).is_none());
+        assert!(screen.image_by_id(5).is_none());
+        assert!(screen.image_by_id(6).is_some());
+
+        let mut byte_screen = Screen::new(10, 2, ScreenConfig::default());
+        let shared = Arc::new(vec![1u8; 16]);
+        let make_img = |id, data: Arc<Vec<u8>>| TerminalImage {
+            id,
+            col: 0,
+            line: 0,
+            cell_width: 1,
+            cell_height: 1,
+            data,
+            pixel_width: 2,
+            pixel_height: 2,
+            z_index: 0,
+            protocol_image_id: 0,
+        };
+        byte_screen.images.insert(1, make_img(1, Arc::clone(&shared)));
+        byte_screen.images.insert(2, make_img(2, Arc::clone(&shared)));
+        byte_screen.enforce_image_quota_with_limits(Some(2), 10, 24);
+        assert_eq!(byte_screen.images().len(), 2);
+
+        byte_screen.images.insert(3, make_img(3, Arc::new(vec![2u8; 16])));
+        byte_screen.enforce_image_quota_with_limits(Some(3), 10, 24);
+        assert_eq!(byte_screen.images().len(), 1);
+        assert!(byte_screen.image_by_id(3).is_some());
     }
 
     #[test]

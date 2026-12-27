@@ -172,6 +172,8 @@ enum State {
         receiver: StreamingFileReceiver,
         replay: ReplayBuffer,
     },
+    Discard,
+    DiscardEscape,
 }
 
 #[derive(Debug, Default)]
@@ -221,6 +223,8 @@ impl Osc1337Interceptor {
             State::StreamingEscape { receiver, replay } => {
                 self.advance_streaming_escape(byte, receiver, replay)
             }
+            State::Discard => self.advance_discard(byte),
+            State::DiscardEscape => self.advance_discard_escape(byte),
         }
     }
 
@@ -379,9 +383,18 @@ impl Osc1337Interceptor {
                     InterceptorResult::Swallow
                 }
                 Ok(()) => {
-                    log::warn!("OSC 1337 streaming error: {:?}", receiver.error());
-                    self.state = State::Passthrough;
-                    InterceptorResult::Replay(replay)
+                    if receiver.is_size_limit_exceeded() {
+                        log::warn!(
+                            "Dropping oversized OSC 1337 File transfer: {:?}",
+                            receiver.error()
+                        );
+                        self.state = State::Discard;
+                        InterceptorResult::Swallow
+                    } else {
+                        log::warn!("OSC 1337 streaming error: {:?}", receiver.error());
+                        self.state = State::Passthrough;
+                        InterceptorResult::Replay(replay)
+                    }
                 }
             },
         }
@@ -408,16 +421,69 @@ impl Osc1337Interceptor {
         }
     }
 
+    fn advance_discard(&mut self, byte: u8) -> InterceptorResult {
+        match byte {
+            0x07 | 0x9c => {
+                self.state = State::Ground;
+                InterceptorResult::Swallow
+            }
+            0x18 | 0x1a => {
+                self.state = State::Ground;
+                InterceptorResult::Forward(ForwardBytes::One([byte]))
+            }
+            0x1b => {
+                self.state = State::DiscardEscape;
+                InterceptorResult::Swallow
+            }
+            _ => {
+                self.state = State::Discard;
+                InterceptorResult::Swallow
+            }
+        }
+    }
+
+    fn advance_discard_escape(&mut self, byte: u8) -> InterceptorResult {
+        match byte {
+            b'\\' => {
+                self.state = State::Ground;
+                InterceptorResult::Swallow
+            }
+            0x18 | 0x1a => {
+                self.state = State::Ground;
+                InterceptorResult::Forward(ForwardBytes::One([byte]))
+            }
+            0x1b => {
+                self.state = State::DiscardEscape;
+                InterceptorResult::Swallow
+            }
+            b']' => {
+                self.state = State::Prefix {
+                    matched: 1,
+                    raw: vec![0x1b, b']'],
+                };
+                InterceptorResult::Swallow
+            }
+            _ => {
+                self.state = State::Ground;
+                InterceptorResult::Forward(ForwardBytes::Two([0x1b, byte]))
+            }
+        }
+    }
+
     fn finish_streaming(
         &mut self,
         receiver: StreamingFileReceiver,
         mut replay: ReplayBuffer,
         terminator: u8,
     ) -> InterceptorResult {
-        let _ = replay.push(terminator);
-        match receiver.finish() {
+        match receiver.finish_internal() {
             Ok(result) => InterceptorResult::Finished(result),
-            Err(error) => {
+            Err((error, true)) => {
+                log::warn!("Dropping oversized OSC 1337 File transfer: {error}");
+                InterceptorResult::Swallow
+            }
+            Err((error, false)) => {
+                let _ = replay.push(terminator);
                 log::warn!("OSC 1337 File streaming failed: {error}; replaying through VTE");
                 InterceptorResult::Replay(replay)
             }

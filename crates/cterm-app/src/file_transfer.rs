@@ -32,13 +32,9 @@ impl FileData {
 
 impl From<StreamingFileData> for FileData {
     fn from(data: StreamingFileData) -> Self {
-        match data {
-            StreamingFileData::Memory(bytes) => FileData::Memory(bytes),
-            StreamingFileData::TempFile { path, size } => {
-                // Note: We take ownership of the path, the StreamingFileData's Drop
-                // will not delete it because we moved the path out
-                FileData::TempFile { path, size }
-            }
+        match data.into_memory_or_temp_file() {
+            Ok(bytes) => FileData::Memory(bytes),
+            Err((path, size)) => FileData::TempFile { path, size },
         }
     }
 }
@@ -102,17 +98,7 @@ impl PendingFileManager {
             log::debug!("Discarding previous pending file");
         }
 
-        // Handle the temp file path - we need to prevent StreamingFileData's Drop from
-        // deleting the temp file. We do this by extracting the path before the data
-        // is dropped.
-        let data = match streaming_data {
-            StreamingFileData::Memory(bytes) => FileData::Memory(bytes),
-            StreamingFileData::TempFile { path, size } => {
-                // Transfer ownership of the temp file path
-                // The original StreamingFileData's Drop won't run because we moved the data
-                FileData::TempFile { path, size }
-            }
-        };
+        let data = FileData::from(streaming_data);
 
         self.pending = Some(PendingFile { id, name, data });
     }
