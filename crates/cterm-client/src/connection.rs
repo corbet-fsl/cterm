@@ -289,6 +289,83 @@ impl CreateSessionOpts {
     }
 }
 
+/// Per-socket-path mutex serializing daemon auto-start across threads and runtimes.
+fn daemon_start_lock(socket_path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(socket_path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn is_fatal_connect_error(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::DaemonUnresponsive(_)
+            | ClientError::VersionMismatch { .. }
+            | ClientError::ProtocolMismatch { .. }
+            | ClientError::DaemonIdentityMismatch { .. }
+            | ClientError::DaemonAuthenticationFailed
+    )
+}
+
+/// Connect to a daemon endpoint, serializing `start_daemon` per socket path so
+/// concurrent startup callers (e.g. initial tab creation and daemon-event
+/// listener) never spawn two `ctermd` processes in a race.
+async fn connect_with_auto_start<T, C, CFut, S>(
+    socket_path: &Path,
+    auto_start: bool,
+    retry_base_delay: std::time::Duration,
+    mut try_connect: C,
+    mut start_daemon: S,
+) -> Result<T>
+where
+    C: FnMut() -> CFut,
+    CFut: std::future::Future<Output = Result<T>>,
+    S: FnMut() -> Result<()>,
+{
+    match try_connect().await {
+        Ok(conn) => return Ok(conn),
+        // A wedged daemon (socket exists and accepts connections, but never answers
+        // the handshake) must NOT trigger auto-start: spawning a second ctermd would
+        // just fail to bind the same socket and exit, and we'd keep retrying against
+        // the wedged one. Surface it immediately so the UI can report it.
+        Err(e) if !auto_start || is_fatal_connect_error(&e) => return Err(e),
+        Err(_) => {}
+    }
+
+    let lock = daemon_start_lock(socket_path);
+    let _guard = lock.lock().await;
+
+    // Re-check after acquiring the lock: another caller may have started the
+    // daemon while we waited.
+    match try_connect().await {
+        Ok(conn) => return Ok(conn),
+        Err(e) if is_fatal_connect_error(&e) => return Err(e),
+        Err(_) => {}
+    }
+
+    start_daemon()?;
+
+    for i in 0..20 {
+        tokio::time::sleep(retry_base_delay * (i + 1)).await;
+        match try_connect().await {
+            Ok(conn) => return Ok(conn),
+            Err(e) if is_fatal_connect_error(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    Err(ClientError::DaemonNotRunning(
+        "Failed to connect after starting daemon".to_string(),
+    ))
+}
+
 /// Connection to a ctermd instance
 #[derive(Clone)]
 pub struct DaemonConnection {
@@ -338,39 +415,14 @@ impl DaemonConnection {
         auto_start: bool,
         managed: Option<&ManagedDaemonConfig>,
     ) -> Result<Self> {
-        // Try connecting first
-        match Self::try_connect(socket_path, managed).await {
-            Ok(conn) => Ok(conn),
-            // A wedged daemon (socket exists and accepts connections, but never answers
-            // the handshake) must NOT trigger auto-start: spawning a second ctermd would
-            // just fail to bind the same socket and exit, and we'd keep retrying against
-            // the wedged one. Surface it immediately so the UI can report it.
-            Err(e @ ClientError::DaemonUnresponsive(_))
-            | Err(e @ ClientError::VersionMismatch { .. })
-            | Err(e @ ClientError::ProtocolMismatch { .. })
-            | Err(e @ ClientError::DaemonIdentityMismatch { .. })
-            | Err(e @ ClientError::DaemonAuthenticationFailed) => Err(e),
-            Err(_) if auto_start => {
-                // Try to start the daemon
-                Self::start_daemon(socket_path, managed)?;
-                // Retry connection with backoff
-                for i in 0..20 {
-                    tokio::time::sleep(std::time::Duration::from_millis(100 * (i + 1))).await;
-                    match Self::try_connect(socket_path, managed).await {
-                        Ok(conn) => return Ok(conn),
-                        Err(e @ ClientError::VersionMismatch { .. })
-                        | Err(e @ ClientError::ProtocolMismatch { .. })
-                        | Err(e @ ClientError::DaemonIdentityMismatch { .. })
-                        | Err(e @ ClientError::DaemonAuthenticationFailed) => return Err(e),
-                        Err(_) => {}
-                    }
-                }
-                Err(ClientError::DaemonNotRunning(
-                    "Failed to connect after starting daemon".to_string(),
-                ))
-            }
-            Err(e) => Err(e),
-        }
+        connect_with_auto_start(
+            socket_path,
+            auto_start,
+            std::time::Duration::from_millis(100),
+            || Self::try_connect(socket_path, managed),
+            || Self::start_daemon(socket_path, managed),
+        )
+        .await
     }
 
     /// Connect to ctermd via TCP (for testing or remote fallback).
@@ -1434,5 +1486,117 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("ctermd-ssh-dev_example.test_2222-")));
+    }
+
+    #[test]
+    fn concurrent_auto_start_spawns_daemon_only_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let socket_path = PathBuf::from(format!(
+            "/tmp/cterm-test-autostart-{}.sock",
+            std::process::id()
+        ));
+        let ready = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = socket_path.clone();
+            let ready = Arc::clone(&ready);
+            let starts = Arc::clone(&starts);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    barrier.wait();
+                    connect_with_auto_start(
+                        &path,
+                        true,
+                        Duration::from_millis(5),
+                        || {
+                            let ready = Arc::clone(&ready);
+                            async move {
+                                if ready.load(Ordering::SeqCst) {
+                                    Ok(())
+                                } else {
+                                    Err(ClientError::Connection("not started".into()))
+                                }
+                            }
+                        },
+                        || {
+                            starts.fetch_add(1, Ordering::SeqCst);
+                            let ready = Arc::clone(&ready);
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(20));
+                                ready.store(true, Ordering::SeqCst);
+                            });
+                            Ok(())
+                        },
+                    )
+                    .await
+                })
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap().expect("both callers should connect");
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn auto_start_skipped_for_fatal_errors_and_disabled_flag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let path = PathBuf::from(format!(
+            "/tmp/cterm-test-autostart-fatal-{}.sock",
+            std::process::id()
+        ));
+
+        let starts = AtomicUsize::new(0);
+        let res: Result<()> = rt.block_on(connect_with_auto_start(
+            &path,
+            false,
+            Duration::from_millis(1),
+            || async { Err(ClientError::Connection("missing".into())) },
+            || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        assert!(res.is_err());
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+        for fatal in [
+            || ClientError::DaemonUnresponsive("wedged".into()),
+            || ClientError::VersionMismatch {
+                daemon: "0.0.1".into(),
+                client: "0.0.2".into(),
+            },
+        ] {
+            let res: Result<()> = rt.block_on(connect_with_auto_start(
+                &path,
+                true,
+                Duration::from_millis(1),
+                || async { Err(fatal()) },
+                || {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            ));
+            assert!(res.is_err());
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+        }
     }
 }
