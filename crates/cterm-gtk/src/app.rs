@@ -106,10 +106,8 @@ fn rgb_css(c: &cterm_core::color::Rgb) -> String {
     format!("rgb({},{},{})", c.r, c.g, c.b)
 }
 
-/// Apply CSS styling to the application
-/// Uses theme colors for terminal-specific elements, leaving system defaults for dialogs, menus, etc.
-pub(crate) fn apply_css(theme: &Theme) {
-    let provider = CssProvider::new();
+/// Build application CSS string for the active theme.
+fn build_css(theme: &Theme) -> String {
     let ui = &theme.ui;
 
     let tab_bar_bg = rgb_css(&ui.tab_bar_background);
@@ -118,8 +116,32 @@ pub(crate) fn apply_css(theme: &Theme) {
     let tab_inactive_text = rgb_css(&ui.tab_inactive_text);
     let border = rgb_css(&ui.border);
 
-    let css = format!(
+    format!(
         r#"
+        /* Menu bar and split pane chrome */
+        menubar {{
+            background-color: {tab_bar_bg};
+            color: {tab_active_text};
+            border-bottom: 1px solid {border};
+        }}
+
+        menubar > item {{
+            color: {tab_active_text};
+            background-color: transparent;
+        }}
+
+        menubar > item:hover,
+        menubar > item:selected {{
+            background-color: alpha({tab_active_bg}, 0.7);
+            color: {tab_active_text};
+        }}
+
+        paned > separator {{
+            background-color: {border};
+            min-width: 2px;
+            min-height: 2px;
+        }}
+
         /* Terminal drawing area - background handled by Cairo drawing */
         .terminal {{
             padding: 0;
@@ -260,8 +282,22 @@ pub(crate) fn apply_css(theme: &Theme) {
             box-shadow: none;
         }}
         "#
-    );
+    )
+}
 
+/// Apply CSS styling and Adwaita color scheme matching the active theme.
+pub(crate) fn apply_css(theme: &Theme) {
+    #[cfg(feature = "adwaita")]
+    {
+        let scheme = match theme.appearance() {
+            cterm_core::ThemeAppearance::Dark => libadwaita::ColorScheme::ForceDark,
+            cterm_core::ThemeAppearance::Light => libadwaita::ColorScheme::ForceLight,
+        };
+        libadwaita::StyleManager::default().set_color_scheme(scheme);
+    }
+
+    let provider = CssProvider::new();
+    let css = build_css(theme);
     provider.load_from_data(&css);
 
     // Apply to the default display
@@ -271,5 +307,26 @@ pub(crate) fn apply_css(theme: &Theme) {
             &provider,
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_css_styles_menubar_and_paned_separator_with_theme_colors() {
+        for theme in [Theme::dark(), Theme::tokyo_night()] {
+            let css = build_css(&theme);
+            let bg = rgb_css(&theme.ui.tab_bar_background);
+            let fg = rgb_css(&theme.ui.tab_active_text);
+            let border = rgb_css(&theme.ui.border);
+
+            assert!(css.contains("menubar"));
+            assert!(css.contains("paned > separator"));
+            assert!(css.contains(&format!("background-color: {bg};")));
+            assert!(css.contains(&format!("color: {fg};")));
+            assert!(css.contains(&format!("background-color: {border};")));
+        }
     }
 }
