@@ -241,65 +241,6 @@ fn parse_hex_to_rgba(hex: &str) -> Option<gtk4::gdk::RGBA> {
     Some(gtk4::gdk::RGBA::new(r, g, b, 1.0))
 }
 
-/// Show the "Find" dialog
-pub fn show_find_dialog<F>(parent: &impl IsA<Window>, callback: F)
-where
-    F: Fn(String, bool, bool) + 'static,
-{
-    let dialog = Dialog::builder()
-        .title("Find in Terminal")
-        .transient_for(parent)
-        .modal(true)
-        .build();
-
-    dialog.add_button("Close", ResponseType::Close);
-    dialog.add_button("Find Next", ResponseType::Ok);
-
-    let content = dialog.content_area();
-    content.set_spacing(12);
-    content.set_margin_top(12);
-    content.set_margin_bottom(12);
-    content.set_margin_start(12);
-    content.set_margin_end(12);
-
-    let grid = Grid::new();
-    grid.set_row_spacing(8);
-    grid.set_column_spacing(12);
-
-    let search_label = Label::new(Some("Search:"));
-    search_label.set_halign(Align::End);
-    grid.attach(&search_label, 0, 0, 1, 1);
-
-    let search_entry = Entry::new();
-    search_entry.set_hexpand(true);
-    grid.attach(&search_entry, 1, 0, 2, 1);
-
-    let case_check = gtk4::CheckButton::with_label("Case sensitive");
-    grid.attach(&case_check, 1, 1, 1, 1);
-
-    let regex_check = gtk4::CheckButton::with_label("Regular expression");
-    grid.attach(&regex_check, 2, 1, 1, 1);
-
-    content.append(&grid);
-
-    let entry_clone = search_entry.clone();
-    let case_clone = case_check.clone();
-    let regex_clone = regex_check.clone();
-
-    dialog.connect_response(move |dialog, response| {
-        if response == ResponseType::Ok {
-            let text = entry_clone.text().to_string();
-            let case_sensitive = case_clone.is_active();
-            let regex = regex_clone.is_active();
-            callback(text, case_sensitive, regex);
-        } else {
-            dialog.close();
-        }
-    });
-
-    dialog.present();
-}
-
 /// Show the About dialog
 pub fn show_about_dialog(parent: &impl IsA<Window>) {
     let about = gtk4::AboutDialog::builder()

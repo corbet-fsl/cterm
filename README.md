@@ -220,6 +220,11 @@ mode keeps the complete plugin surface disabled.
 
 **Scrollback:** Use mouse wheel or trackpad to scroll through terminal history.
 
+**Find (GTK):** the search bar opens over the active pane and searches as you
+type. `Enter` or `F3` goes to the next (newer) match, `Shift+Enter` or
+`Shift+F3` to the previous (older) one, `Aa` and `.*` switch case sensitivity
+and regular expressions, and `Escape` closes the bar.
+
 ## Quick Launch
 
 Press **Cmd+G** (macOS) or **Ctrl+Shift+G** (Linux/Windows) to open the Quick Launch overlay. It provides a fuzzy search over your tab templates, letting you instantly open a new tab or switch to an existing one.

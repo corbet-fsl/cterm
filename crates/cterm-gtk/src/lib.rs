@@ -15,6 +15,7 @@ mod notification_bar;
 mod pane;
 mod quick_open;
 mod remotes_dialog;
+mod search_bar;
 mod session_dialog;
 mod ssh_prompt;
 mod tab_bar;

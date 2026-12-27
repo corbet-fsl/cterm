@@ -9,6 +9,14 @@ is omitted for readability.
 
 ## [Unreleased]
 
+### Fixed
+- Find no longer crashes on a query starting with a non-ASCII character,
+  regular expressions matching nothing (`x*`) no longer count empty
+  matches, highlights stay on their text when a full scrollback drops old
+  lines, and large result sets no longer slow down drawing.
+- GTK: typing in Quick Open (or another text field inside the window) is no
+  longer redirected to the terminal.
+
 ### Added
 - Same-TTY transfer pre-authorization (decided policy, condition 1):
   `cterm transfer --allow-once --session <id>` mints a single-use skip
@@ -47,8 +55,15 @@ is omitted for readability.
 - Find-match highlighting with keyboard navigation: `find` results use
   cell-accurate coordinates (wide spacers excluded), matches highlight in
   the viewport with the active match solid, and `F3`/`Shift+F3` cycle with
-  wraparound (configurable). GTK renders the highlights; Cocoa/Win32 and
-  a non-modal search bar follow.
+  wraparound (configurable). GTK renders the highlights; Cocoa/Win32
+  follow.
+- Search bar on GTK: find (`Ctrl+Shift+F` or Terminal > Find) now opens a
+  non-modal bar floating over the pane instead of a dialog. It searches as
+  you type, shows "n of m", moves with `Enter`/`Shift+Enter` (and
+  `F3`/`Shift+F3`) while scrolling the match into view, has case-sensitive
+  and regular-expression toggles, and `Escape` closes it, removes the
+  highlights and returns to the terminal. Each split pane keeps its own bar
+  and query.
 - Image decoding accepts WebP and NetPBM alongside PNG/JPEG/GIF
   (animated-PNG default images ride the PNG path), with magic-byte routing
   for the new formats.

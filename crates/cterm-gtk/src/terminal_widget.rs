@@ -47,6 +47,7 @@ use crate::keyboard::{
     associated_text_for_gdk_key, gtk_state_to_modifiers, keyval_to_key, reported_key_from_gdk,
     should_route_enhanced_key, ReportedKey,
 };
+use crate::search_bar::SearchBar;
 
 /// Cell dimensions calculated from font metrics
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +105,7 @@ struct PreeditState {
 /// Terminal widget wrapping GTK drawing area
 pub struct TerminalWidget {
     drawing_area: DrawingArea,
+    search: SearchBar,
     terminal: Arc<Mutex<Terminal>>,
     theme: Theme,
     font_family: String,
@@ -392,87 +394,15 @@ impl TerminalWidget {
         }
     }
 
-    /// Search for text in terminal buffer (scrollback + visible)
-    ///
-    /// Returns the number of matches found. If matches are found, scrolls to the first match.
-    pub fn find(&self, pattern: &str, case_sensitive: bool, regex: bool) -> usize {
-        let results = {
-            let term = self.terminal.lock();
-            term.find(pattern, case_sensitive, regex)
-        };
-        let count = results.len();
-
-        {
-            let mut term = self.terminal.lock();
-            term.screen_mut().set_find_matches(results);
-            if let Some(active) = term.screen().active_find_match() {
-                let line_idx = active.line;
-                drop(term);
-
-                let mut term = self.terminal.lock();
-                term.scroll_to_line(line_idx);
-                self.drawing_area.queue_draw();
-            }
-        }
-
-        count
+    /// The widget a pane places in its layout: the terminal with its search
+    /// bar floating over it.
+    pub fn container(&self) -> &gtk4::Overlay {
+        self.search.container()
     }
 
-    /// Cycle to the next find match, scrolling it into view.
-    pub fn find_next(&self) -> bool {
-        let mut term = self.terminal.lock();
-        if !term.screen_mut().find_next() {
-            return false;
-        }
-        if let Some(active) = term.screen().active_find_match() {
-            let line_idx = active.line;
-            drop(term);
-
-            let mut term = self.terminal.lock();
-            term.scroll_to_line(line_idx);
-            self.drawing_area.queue_draw();
-            return true;
-        }
-        false
-    }
-
-    /// Cycle to the previous find match, scrolling it into view.
-    pub fn find_previous(&self) -> bool {
-        let mut term = self.terminal.lock();
-        if !term.screen_mut().find_previous() {
-            return false;
-        }
-        if let Some(active) = term.screen().active_find_match() {
-            let line_idx = active.line;
-            drop(term);
-
-            let mut term = self.terminal.lock();
-            term.scroll_to_line(line_idx);
-            self.drawing_area.queue_draw();
-            return true;
-        }
-        false
-    }
-
-    /// Search and return all matches (for iteration/highlighting)
-    #[allow(dead_code)]
-    pub fn find_all(
-        &self,
-        pattern: &str,
-        case_sensitive: bool,
-        regex: bool,
-    ) -> Vec<cterm_core::SearchResult> {
-        let term = self.terminal.lock();
-        term.find(pattern, case_sensitive, regex)
-    }
-
-    /// Scroll to a specific search result
-    #[allow(dead_code)]
-    pub fn scroll_to_result(&self, result: &cterm_core::SearchResult) {
-        let mut term = self.terminal.lock();
-        term.scroll_to_line(result.line);
-        drop(term);
-        self.drawing_area.queue_draw();
+    /// This pane's search bar.
+    pub(crate) fn search(&self) -> &SearchBar {
+        &self.search
     }
 
     /// Scroll the local viewport up by a fixed number of physical rows.
@@ -2314,6 +2244,7 @@ impl TerminalWidget {
         let cell_dims = Rc::new(RefCell::new(cell_dims));
 
         let widget = Self {
+            search: SearchBar::new(&drawing_area, Arc::clone(&terminal), Rc::clone(&cell_dims)),
             drawing_area: drawing_area.clone(),
             terminal: Arc::clone(&terminal),
             theme: theme.clone(),
@@ -2423,6 +2354,7 @@ impl TerminalWidget {
         let cell_dims = Rc::new(RefCell::new(cell_dims));
 
         let widget = Self {
+            search: SearchBar::new(&drawing_area, Arc::clone(&terminal), Rc::clone(&cell_dims)),
             drawing_area: drawing_area.clone(),
             terminal: Arc::clone(&terminal),
             theme: theme.clone(),

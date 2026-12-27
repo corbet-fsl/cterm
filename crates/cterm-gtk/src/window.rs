@@ -29,6 +29,7 @@ use crate::menu;
 use crate::notification_bar::NotificationBar;
 use crate::pane::PaneSet;
 use crate::quick_open::QuickOpenOverlay;
+use crate::search_bar::is_in_search_bar;
 use crate::tab_bar::TabBar;
 use crate::terminal_widget::{frontend_palette, parse_rgb, CellDimensions, TerminalWidget};
 
@@ -160,7 +161,9 @@ impl TabEntry {
     }
 
     fn activate_pane(&mut self, id: PaneId) -> bool {
-        let rebuild = self.panes.is_zoomed();
+        // Re-activating the zoomed pane must not rebuild it: that would take
+        // the focus away from it again.
+        let rebuild = self.panes.is_zoomed() && self.active_pane_id() != id;
         if self.panes.set_active(id).is_err() {
             return false;
         }
@@ -188,13 +191,13 @@ impl TabEntry {
             self.rebuild_panes();
         } else {
             self.panes
-                .update_styles(|pane| pane.terminal.widget().clone().upcast());
+                .update_styles(|pane| pane.terminal.container().clone().upcast());
         }
     }
 
     fn rebuild_panes(&self) {
         self.panes.rebuild(&self.pane_container, |pane| {
-            pane.terminal.widget().clone().upcast()
+            pane.terminal.container().clone().upcast()
         });
         self.sync_broadcast_peers();
     }
@@ -1771,52 +1774,24 @@ impl CtermWindow {
         }
 
         {
-            let window_clone = window.clone();
             let tabs = Rc::clone(&tabs);
             let notebook = notebook.clone();
             let action = gio::SimpleAction::new("find", None);
             action.connect_activate(move |_, _| {
-                let tabs = Rc::clone(&tabs);
-                let notebook = notebook.clone();
-                dialogs::show_find_dialog(&window_clone, move |text, case_sensitive, regex| {
-                    log::info!("Find: '{}' case={} regex={}", text, case_sensitive, regex);
-                    if let Some(page_idx) = notebook.current_page() {
-                        let tabs = tabs.borrow();
-                        if let Some(tab) = tabs.get(page_idx as usize) {
-                            let count = tab.terminal.find(&text, case_sensitive, regex);
-                            log::info!("Found {} matches", count);
-                        }
-                    }
-                });
-            });
-            window.add_action(&action);
-        }
-
-        {
-            let tabs = Rc::clone(&tabs);
-            let notebook = notebook.clone();
-            let action = gio::SimpleAction::new("find-next", None);
-            action.connect_activate(move |_, _| {
-                if let Some(page_idx) = notebook.current_page() {
-                    let tabs = tabs.borrow();
-                    if let Some(tab) = tabs.get(page_idx as usize) {
-                        tab.terminal.find_next();
-                    }
+                if let Some(terminal) = current_terminal(&notebook, &tabs) {
+                    terminal.search().open();
                 }
             });
             window.add_action(&action);
         }
 
-        {
+        for (name, forward) in [("find-next", true), ("find-previous", false)] {
             let tabs = Rc::clone(&tabs);
             let notebook = notebook.clone();
-            let action = gio::SimpleAction::new("find-previous", None);
+            let action = gio::SimpleAction::new(name, None);
             action.connect_activate(move |_, _| {
-                if let Some(page_idx) = notebook.current_page() {
-                    let tabs = tabs.borrow();
-                    if let Some(tab) = tabs.get(page_idx as usize) {
-                        tab.terminal.find_previous();
-                    }
+                if let Some(terminal) = current_terminal(&notebook, &tabs) {
+                    terminal.search().step(forward);
                 }
             });
             window.add_action(&action);
@@ -2933,7 +2908,9 @@ impl CtermWindow {
                 return glib::Propagation::Proceed;
             };
 
-            activate_shared_action(&window, &action);
+            if !text_field_takes(&window, &action) {
+                activate_shared_action(&window, &action);
+            }
             glib::Propagation::Stop
         });
 
@@ -2994,6 +2971,7 @@ impl CtermWindow {
 
         let notebook = self.notebook.clone();
         let tabs = Rc::clone(&self.tabs);
+        let window = self.window.clone();
 
         focus_controller.connect_key_pressed(move |_controller, keyval, _keycode, state| {
             // Skip modifier keys and menu activation keys
@@ -3013,6 +2991,13 @@ impl CtermWindow {
             );
 
             if is_modifier {
+                return glib::Propagation::Proceed;
+            }
+
+            // Keys typed into a text field or the search bar stay there.
+            if gtk4::prelude::RootExt::focus(&window)
+                .is_some_and(|widget| widget.is::<gtk4::Text>() || is_in_search_bar(&widget))
+            {
                 return glib::Propagation::Proceed;
             }
 
@@ -3612,7 +3597,7 @@ impl CtermWindow {
         pane_container.set_hexpand(true);
         pane_container.set_vexpand(true);
         panes.rebuild(&pane_container, |pane| {
-            pane.terminal.widget().clone().upcast()
+            pane.terminal.container().clone().upcast()
         });
         let page_num = self
             .notebook
@@ -3875,12 +3860,12 @@ fn setup_tab_callbacks(
     let tabs_focus = Rc::clone(tabs);
     let tab_bar_focus = tab_bar.clone();
     let window_focus = window.clone();
-    terminal.widget().connect_has_focus_notify(move |widget| {
-        if !widget.has_focus() {
-            return;
-        }
+    let activate = Rc::new(move || {
         let title = {
-            let mut tabs = tabs_focus.borrow_mut();
+            // Focus can move while the registry is in use (closing a tab).
+            let Ok(mut tabs) = tabs_focus.try_borrow_mut() else {
+                return;
+            };
             let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
                 return;
             };
@@ -3888,13 +3873,25 @@ fn setup_tab_callbacks(
             if !tab.activate_pane(pane_id) {
                 return;
             }
-            previous.send_focus_event(false);
-            tab.terminal.send_focus_event(true);
+            if !Rc::ptr_eq(&previous, &tab.terminal) {
+                previous.send_focus_event(false);
+                tab.terminal.send_focus_event(true);
+            }
             tab.title.clone()
         };
         tab_bar_focus.set_title(tab_id, &title);
         window_focus.set_title(Some(&title));
     });
+    let activate_terminal = Rc::clone(&activate);
+    terminal.widget().connect_has_focus_notify(move |widget| {
+        if widget.has_focus() {
+            activate_terminal();
+        }
+    });
+    // Clicking into another pane's search bar makes that pane the active one.
+    let search_focus = gtk4::EventControllerFocus::new();
+    search_focus.connect_enter(move |_| activate());
+    terminal.search().bar().add_controller(search_focus);
 
     // File transfer callback
     let file_manager_transfer = Rc::clone(file_manager);
@@ -3973,7 +3970,7 @@ fn finalize_new_tab(
         launch_context,
     });
     panes.rebuild(&pane_container, |pane| {
-        pane.terminal.widget().clone().upcast()
+        pane.terminal.container().clone().upcast()
     });
     let page_num = notebook.append_page(&pane_container, None::<&gtk4::Widget>);
 
@@ -5617,22 +5614,46 @@ fn close_other_tabs_now(
     sync_tab_bar_active(tab_bar, tabs, notebook);
 }
 
-/// Sync tab bar active state with notebook
+/// The active pane of the current tab, without keeping the registry borrowed.
+fn current_terminal(
+    notebook: &Notebook,
+    tabs: &Rc<RefCell<Vec<TabEntry>>>,
+) -> Option<Rc<TerminalWidget>> {
+    let page = notebook.current_page()?;
+    tabs.borrow()
+        .get(page as usize)
+        .map(|tab| Rc::clone(&tab.terminal))
+}
+
 /// Focus the active terminal in the currently visible notebook page.
 fn focus_current_terminal(notebook: &Notebook, tabs: &Rc<RefCell<Vec<TabEntry>>>) {
-    let widget = notebook.current_page().and_then(|page| {
-        tabs.borrow()
-            .get(page as usize)
-            .map(|tab| tab.terminal.widget().clone())
-    });
-    if let Some(widget) = widget {
+    if let Some(terminal) = current_terminal(notebook, tabs) {
         // `grab_focus` synchronously emits `notify::has-focus`. Drop the tab
         // registry borrow first because that callback activates the pane and
         // therefore needs a mutable borrow of the same registry.
-        widget.grab_focus();
+        terminal.widget().grab_focus();
     }
 }
 
+/// Hand clipboard and selection shortcuts to a focused text field instead of
+/// the terminal behind it. Returns whether the field took the action.
+fn text_field_takes(window: &ApplicationWindow, action: &Action) -> bool {
+    let Some(text) = gtk4::prelude::RootExt::focus(window)
+        .and_then(|widget| widget.downcast::<gtk4::Text>().ok())
+    else {
+        return false;
+    };
+    let name = match action {
+        Action::Paste => "clipboard.paste",
+        // Without a selection in the field, Copy still means the terminal's.
+        Action::Copy if text.selection_bounds().is_some() => "clipboard.copy",
+        Action::SelectAll => "selection.select-all",
+        _ => return false,
+    };
+    text.activate_action(name, None).is_ok()
+}
+
+/// Sync tab bar active state with notebook
 fn sync_tab_bar_active(tab_bar: &TabBar, tabs: &Rc<RefCell<Vec<TabEntry>>>, notebook: &Notebook) {
     if let Some(page_idx) = notebook.current_page() {
         let tabs = tabs.borrow();

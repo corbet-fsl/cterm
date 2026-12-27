@@ -125,7 +125,7 @@ fn apply_css(theme: &Theme) {
             padding: 0;
         }}
 
-        .terminal.pane-active {{
+        .pane-active > .terminal {{
             outline: 1px solid {border};
             outline-offset: -1px;
         }}
@@ -232,6 +232,24 @@ fn apply_css(theme: &Theme) {
             min-height: 0;
             padding: 2px 12px;
             border-radius: 4px;
+        }}
+
+        /* Search bar floating over a terminal pane */
+        .search-bar {{
+            background-color: {tab_bar_bg};
+            border: 1px solid {border};
+            border-radius: 6px;
+            padding: 4px;
+        }}
+
+        .search-bar label {{
+            color: {tab_active_text};
+        }}
+
+        .search-bar button {{
+            min-height: 0;
+            min-width: 0;
+            padding: 2px 6px;
         }}
 
         /* Remove popover shadow - alpha compositing is unreliable on X11 */
