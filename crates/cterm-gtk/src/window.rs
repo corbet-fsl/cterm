@@ -240,9 +240,30 @@ fn report_window_visibility(tabs: &Rc<RefCell<Vec<TabEntry>>>, window_visible: b
     }
 }
 
+/// Position the tab bar either under the menu bar (`Top`) or under the
+/// terminal notebook (`Bottom`).
+fn apply_tab_bar_position(
+    main_box: &GtkBox,
+    menu_bar: &PopoverMenuBar,
+    notebook: &Notebook,
+    tab_bar: &TabBar,
+    position: cterm_app::config::TabBarPosition,
+) {
+    match position {
+        cterm_app::config::TabBarPosition::Top => {
+            main_box.reorder_child_after(tab_bar.widget(), Some(menu_bar));
+        }
+        cterm_app::config::TabBarPosition::Bottom => {
+            main_box.reorder_child_after(tab_bar.widget(), Some(notebook));
+        }
+    }
+    tab_bar.set_position(position);
+}
+
 /// Main window container
 pub struct CtermWindow {
     pub window: ApplicationWindow,
+    main_box: GtkBox,
     pub notebook: Notebook,
     pub tab_bar: TabBar,
     pub config: Rc<RefCell<Config>>,
@@ -990,6 +1011,7 @@ impl CtermWindow {
 
         let cterm_window = Self {
             window: window.clone(),
+            main_box: main_box.clone(),
             notebook: notebook.clone(),
             tab_bar,
             config: Rc::new(RefCell::new(config.clone())),
@@ -997,7 +1019,7 @@ impl CtermWindow {
             shortcuts,
             tabs: Rc::new(RefCell::new(Vec::new())),
             next_tab_id: Rc::new(RefCell::new(0)),
-            menu_bar,
+            menu_bar: menu_bar.clone(),
             has_bell,
             config_notice_bar,
             notification_bar,
@@ -1027,10 +1049,22 @@ impl CtermWindow {
         // Set up notification bar callbacks for file transfers
         cterm_window.setup_notification_bar();
 
+        // Apply configured tab bar placement and visibility mode
+        apply_tab_bar_position(
+            &cterm_window.main_box,
+            &cterm_window.menu_bar,
+            &cterm_window.notebook,
+            &cterm_window.tab_bar,
+            config.tabs.tab_bar_position,
+        );
+        cterm_window
+            .tab_bar
+            .set_visibility_mode(config.tabs.show_tab_bar);
+
         // Create initial tab
         cterm_window.new_tab();
 
-        // Initially hide tab bar (only one tab)
+        // Refresh tab bar visibility for the initial tab count
         cterm_window.tab_bar.update_visibility();
 
         // Set up tab bar callbacks
@@ -1117,6 +1151,7 @@ impl CtermWindow {
 
         let cterm_window = Self {
             window: window.clone(),
+            main_box: main_box.clone(),
             notebook: notebook.clone(),
             tab_bar,
             config: Rc::new(RefCell::new(config.clone())),
@@ -1124,7 +1159,7 @@ impl CtermWindow {
             shortcuts,
             tabs: Rc::new(RefCell::new(Vec::new())),
             next_tab_id: Rc::new(RefCell::new(0)),
-            menu_bar,
+            menu_bar: menu_bar.clone(),
             has_bell,
             config_notice_bar,
             notification_bar,
@@ -1142,8 +1177,16 @@ impl CtermWindow {
         cterm_window.setup_notification_bar();
 
         // No initial tab — caller will add tabs
-
-        cterm_window.tab_bar.update_visibility();
+        apply_tab_bar_position(
+            &cterm_window.main_box,
+            &cterm_window.menu_bar,
+            &cterm_window.notebook,
+            &cterm_window.tab_bar,
+            config.tabs.tab_bar_position,
+        );
+        cterm_window
+            .tab_bar
+            .set_visibility_mode(config.tabs.show_tab_bar);
         cterm_window.setup_tab_bar_callbacks();
         cterm_window.setup_tab_switch_handler();
         cterm_window.setup_close_request_handler();
@@ -2158,6 +2201,9 @@ impl CtermWindow {
         // Help menu actions
         {
             let window_clone = window.clone();
+            let main_box_clone = self.main_box.clone();
+            let notebook_clone = notebook.clone();
+            let tab_bar_clone = tab_bar.clone();
             let config = Rc::clone(&config);
             let shortcuts = Rc::clone(&self.shortcuts);
             let menu_bar_clone = menu_bar.clone();
@@ -2170,6 +2216,9 @@ impl CtermWindow {
                 let config_for_save = Rc::clone(&config);
                 let shortcuts_for_save = Rc::clone(&shortcuts);
                 let menu_bar = menu_bar_clone.clone();
+                let main_box = main_box_clone.clone();
+                let notebook = notebook_clone.clone();
+                let tab_bar = tab_bar_clone.clone();
                 dialogs::show_preferences_dialog(&window_clone, &cfg, move |new_config| {
                     log::info!("Preferences saved");
                     // Save to disk
@@ -2185,6 +2234,15 @@ impl CtermWindow {
                         crate::get_args().updater_enabled(),
                         crate::get_args().managed,
                     );
+                    // Apply tab bar placement and visibility immediately
+                    apply_tab_bar_position(
+                        &main_box,
+                        &menu_bar,
+                        &notebook,
+                        &tab_bar,
+                        new_config.tabs.tab_bar_position,
+                    );
+                    tab_bar.set_visibility_mode(new_config.tabs.show_tab_bar);
                     // The key controller borrows this shared manager for every
                     // event, so shortcut edits take effect immediately.
                     *shortcuts_for_save.borrow_mut() = shortcut_manager(&new_config);

@@ -18,6 +18,8 @@ is omitted for readability.
   dismissable notice banner in the window naming each file and error.
 - `docs/configuration.md` now documents `cursor_style` and `cursor_blink`
   (and `background_image*`) directly under `[appearance]` to match the parser.
+- GTK: `show_tab_bar` (`always`/`multiple`/`never`) and `tab_bar_position`
+  (`top`/`bottom`) are now honoured on startup and when preferences are saved.
 - OSC 52 clipboard writes now bypass VTE's 8 KB OSC buffer via a bounded
   pre-VTE interceptor (4 MiB cap), accept unpadded base64, and treat empty
   payloads as clipboard clears.

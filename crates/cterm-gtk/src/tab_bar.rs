@@ -1,8 +1,10 @@
 //! Custom tab bar widget
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+use cterm_app::config::{TabBarPosition, TabBarVisibility};
 
 use gtk4::gio::{Menu, SimpleAction, SimpleActionGroup};
 use gtk4::prelude::*;
@@ -22,6 +24,15 @@ fn invoke_tab_callback(callbacks: &TabCallbackMap, tab_id: u64) {
     }
 }
 
+/// Decide whether the tab bar should be visible for a given mode and tab count.
+pub(crate) fn should_show_tab_bar(visibility: TabBarVisibility, tab_count: usize) -> bool {
+    match visibility {
+        TabBarVisibility::Always => true,
+        TabBarVisibility::Multiple => tab_count > 1,
+        TabBarVisibility::Never => false,
+    }
+}
+
 /// Tab bar widget
 #[derive(Clone)]
 pub struct TabBar {
@@ -31,6 +42,7 @@ pub struct TabBar {
     new_tab_button: Button,
     tabs: Rc<RefCell<Vec<TabInfo>>>,
     active_tab: Rc<RefCell<Option<u64>>>,
+    visibility: Rc<Cell<TabBarVisibility>>,
     on_new_tab: TabCallback,
     on_close_callbacks: TabCallbackMap,
     on_click_callbacks: TabCallbackMap,
@@ -88,6 +100,7 @@ impl TabBar {
             new_tab_button: new_tab_button.clone(),
             tabs: Rc::new(RefCell::new(Vec::new())),
             active_tab: Rc::new(RefCell::new(None)),
+            visibility: Rc::new(Cell::new(TabBarVisibility::default())),
             on_new_tab: Rc::new(RefCell::new(None)),
             on_close_callbacks: Rc::new(RefCell::new(HashMap::new())),
             on_click_callbacks: Rc::new(RefCell::new(HashMap::new())),
@@ -462,11 +475,25 @@ impl TabBar {
             .any(|tab| tab.id == id && tab.bell_icon.is_visible())
     }
 
-    /// Update tab bar visibility based on tab count
-    /// Hide when there's only one tab, show when there are multiple
+    /// Set the configured visibility mode and update visibility immediately.
+    pub fn set_visibility_mode(&self, mode: TabBarVisibility) {
+        self.visibility.set(mode);
+        self.update_visibility();
+    }
+
+    /// Update tab bar visibility according to the configured mode and tab count.
     pub fn update_visibility(&self) {
         let tab_count = self.tabs.borrow().len();
-        self.container.set_visible(tab_count > 1);
+        self.container
+            .set_visible(should_show_tab_bar(self.visibility.get(), tab_count));
+    }
+
+    /// Apply visual styling for top vs bottom tab bar placement.
+    pub fn set_position(&self, position: TabBarPosition) {
+        match position {
+            TabBarPosition::Top => self.container.remove_css_class("tab-bar-bottom"),
+            TabBarPosition::Bottom => self.container.add_css_class("tab-bar-bottom"),
+        }
     }
 
     /// Check if any tab has a bell indicator active
@@ -526,5 +553,17 @@ mod tests {
         invoke_tab_callback(&callbacks, 42);
         assert_eq!(hits.get(), 1);
         assert!(!callbacks.borrow().contains_key(&42));
+    }
+
+    #[test]
+    fn should_show_tab_bar_honours_all_visibility_modes() {
+        for count in [0, 1, 2, 5] {
+            assert!(should_show_tab_bar(TabBarVisibility::Always, count));
+            assert!(!should_show_tab_bar(TabBarVisibility::Never, count));
+            assert_eq!(
+                should_show_tab_bar(TabBarVisibility::Multiple, count),
+                count > 1
+            );
+        }
     }
 }

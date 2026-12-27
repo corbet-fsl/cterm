@@ -209,6 +209,12 @@ fn build_css(theme: &Theme) -> String {
             border-bottom: 1px solid {border};
         }}
 
+        .tab-bar.tab-bar-bottom {{
+            padding: 0 4px 4px 4px;
+            border-bottom: none;
+            border-top: 1px solid {border};
+        }}
+
         .tab-item {{
             border: none;
             border-radius: 6px 6px 2px 2px;
@@ -219,6 +225,10 @@ fn build_css(theme: &Theme) -> String {
             color: {tab_inactive_text};
             transition: background-color 150ms ease-in-out,
                         color 150ms ease-in-out;
+        }}
+
+        .tab-bar.tab-bar-bottom .tab-item {{
+            border-radius: 2px 2px 6px 6px;
         }}
 
         .tab-item:hover {{
@@ -391,6 +401,7 @@ mod tests {
 
             assert!(css.contains("menubar"));
             assert!(css.contains("paned > separator"));
+            assert!(css.contains(".tab-bar.tab-bar-bottom"));
             assert!(css.contains(&format!("background-color: {bg};")));
             assert!(css.contains(&format!("color: {fg};")));
             assert!(css.contains(&format!("background-color: {border};")));

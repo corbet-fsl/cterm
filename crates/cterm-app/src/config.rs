@@ -478,7 +478,7 @@ impl Default for TabsConfig {
 }
 
 /// Tab bar visibility options
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TabBarVisibility {
     #[default]
@@ -488,7 +488,7 @@ pub enum TabBarVisibility {
 }
 
 /// Tab bar position
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TabBarPosition {
     #[default]
@@ -2585,5 +2585,26 @@ size = 12
         assert!(!parsed.appearance.cursor_blink);
         assert_eq!(parsed.appearance.font.family, "JetBrains Mono");
         assert_eq!(parsed.appearance.font.size, 12.0);
+    }
+
+    #[test]
+    fn test_tab_bar_settings_parse() {
+        for (raw, expected) in [
+            ("always", TabBarVisibility::Always),
+            ("multiple", TabBarVisibility::Multiple),
+            ("never", TabBarVisibility::Never),
+        ] {
+            let parsed: Config =
+                toml::from_str(&format!("[tabs]\nshow_tab_bar = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.tabs.show_tab_bar, expected);
+        }
+        for (raw, expected) in [
+            ("top", TabBarPosition::Top),
+            ("bottom", TabBarPosition::Bottom),
+        ] {
+            let parsed: Config =
+                toml::from_str(&format!("[tabs]\ntab_bar_position = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.tabs.tab_bar_position, expected);
+        }
     }
 }
