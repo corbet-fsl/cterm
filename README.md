@@ -65,14 +65,7 @@ include or test an X11 fallback.
 
 ### Pre-built Binaries
 
-| Platform | Download |
-|----------|----------|
-| **macOS** (Universal) | [DMG Installer](https://github.com/corbet-labs/cterm/releases/latest/download/cterm-macos-universal.dmg) |
-| **Windows** (x64) | [Installer](https://github.com/corbet-labs/cterm/releases/latest/download/cterm-windows-x86_64-setup.exe) · [ZIP](https://github.com/corbet-labs/cterm/releases/latest/download/cterm-windows-x86_64.zip) |
-| **Linux** (x64) | [tar.gz](https://github.com/corbet-labs/cterm/releases/latest/download/cterm-linux-x86_64.tar.gz) |
-| **Linux** (ARM64) | [tar.gz](https://github.com/corbet-labs/cterm/releases/latest/download/cterm-linux-arm64.tar.gz) |
-
-Or browse all releases on the [GitHub Releases](https://github.com/corbet-labs/cterm/releases) page.
+There are no releases yet. Build from source, as described below.
 
 ### Building from Source
 
