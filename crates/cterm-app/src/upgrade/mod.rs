@@ -18,5 +18,6 @@ pub use state::{
     UpgradeState, WindowUpgradeState,
 };
 pub use updater::{
-    UpdateError, UpdateInfo, Updater, CTERM_FORGE_HOST, CTERM_GITHUB_REPOSITORY, CTERM_REPOSITORY,
+    is_package_managed, is_package_managed_path, self_update_enabled, UpdateError, UpdateInfo,
+    Updater, CTERM_FORGE_HOST, CTERM_GITHUB_REPOSITORY, CTERM_REPOSITORY,
 };

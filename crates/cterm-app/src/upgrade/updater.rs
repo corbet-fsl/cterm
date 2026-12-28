@@ -40,6 +40,9 @@ pub enum UpdateError {
     #[error("No suitable release asset found for this platform")]
     NoAssetFound,
 
+    #[error("Self-update is disabled because cterm is managed by a package manager")]
+    SelfUpdateDisabled,
+
     #[error("Unsupported update platform: {os}/{arch}")]
     UnsupportedPlatform { os: String, arch: String },
 
@@ -48,6 +51,110 @@ pub enum UpdateError {
 
     #[error("Release not found")]
     NotFound,
+}
+
+/// Returns `true` if `path` resides under `/nix/store`.
+fn is_nix_store_path(path: &Path) -> bool {
+    path.starts_with("/nix/store")
+}
+
+/// Returns `true` if the current user can write to `dir`.
+fn dir_is_writable_by_user(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if !dir.is_dir() {
+            return false;
+        }
+        let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        if !dir.is_dir() {
+            return false;
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let probe = dir.join(format!(".cterm-write-probe-{}-{nonce}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Returns `true` when the executable at `exe` appears to be owned by a package
+/// manager: located under `/nix/store` (directly or after resolving symlinks),
+/// or inside a directory the current user cannot write to.
+pub fn is_package_managed_path(exe: &Path) -> bool {
+    if is_nix_store_path(exe) {
+        return true;
+    }
+    let resolved = match std::fs::canonicalize(exe) {
+        Ok(path) => path,
+        Err(_) => {
+            if let Ok(target) = std::fs::read_link(exe) {
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    exe.parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or(target)
+                };
+                if is_nix_store_path(&target) {
+                    return true;
+                }
+                target
+            } else {
+                exe.to_path_buf()
+            }
+        }
+    };
+    if is_nix_store_path(&resolved) {
+        return true;
+    }
+    let Some(parent) = resolved.parent() else {
+        return true;
+    };
+    if !dir_is_writable_by_user(parent) {
+        return true;
+    }
+    if let Some(raw_parent) = exe.parent() {
+        if raw_parent != parent && !dir_is_writable_by_user(raw_parent) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cached check for whether the currently running binary is owned by a package
+/// manager. Fails closed (`true`) if the executable path cannot be determined.
+pub fn is_package_managed() -> bool {
+    static MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MANAGED.get_or_init(|| {
+        std::env::current_exe()
+            .map(|p| is_package_managed_path(&p))
+            .unwrap_or(true)
+    })
+}
+
+/// Returns `true` when the self-updater may run for the current executable.
+pub fn self_update_enabled() -> bool {
+    !is_package_managed()
 }
 
 /// Information about an available update
@@ -105,15 +212,13 @@ impl Updater {
         Ok(rsurl::Request::get(url)?.header("User-Agent", &self.user_agent))
     }
 
-    /// Check for available updates
-    ///
-    /// Returns `Some(UpdateInfo)` if a newer version is available,
-    /// `None` if already on the latest version.
-    /// Forgejo "latest release" API URL for this repository. The response
-    /// shape is GitHub-like (`tag_name`, `assets[].browser_download_url`).
-    pub fn latest_release_url(&self) -> String {
+    /// Forgejo releases list API URL for this repository. The response is a
+    /// JSON array of release objects (`tag_name`, `draft`, `prerelease`,
+    /// `assets[].browser_download_url`). We fetch the list instead of
+    /// `/releases/latest` because patch releases may carry `linux-x86_64` only.
+    pub fn releases_url(&self) -> String {
         format!(
-            "https://{CTERM_FORGE_HOST}/api/v1/repos/{}/releases/latest",
+            "https://{CTERM_FORGE_HOST}/api/v1/repos/{}/releases?draft=false&pre-release=false&limit=50",
             self.repo
         )
     }
@@ -123,8 +228,17 @@ impl Updater {
         format!("https://{CTERM_FORGE_HOST}/{}/releases", self.repo)
     }
 
+    /// Check for available updates.
+    ///
+    /// Returns `Some(UpdateInfo)` for the newest published release that carries
+    /// an archive for the current platform, or `None` if already up to date (or
+    /// no newer release provides an asset for this platform).
     pub fn check_for_update(&self) -> Result<Option<UpdateInfo>, UpdateError> {
-        let url = self.latest_release_url();
+        if is_package_managed() {
+            return Err(UpdateError::SelfUpdateDisabled);
+        }
+
+        let url = self.releases_url();
 
         let response = self
             .get(&url)?
@@ -146,68 +260,105 @@ impl Updater {
             }
         }
 
-        let release: Value =
+        if response.status >= 400 {
+            return Err(UpdateError::Http(rsurl::Error::Status {
+                code: response.status,
+                reason: String::new(),
+            }));
+        }
+
+        let releases: Vec<Value> =
             serde_json::from_slice(&response.body).map_err(|e| UpdateError::Json(e.to_string()))?;
 
-        self.parse_release(&release)
+        self.parse_releases(&releases)
     }
 
-    /// Parse a Forgejo release response
-    fn parse_release(&self, release: &Value) -> Result<Option<UpdateInfo>, UpdateError> {
-        self.parse_release_for_target(release, std::env::consts::OS, std::env::consts::ARCH)
+    /// Select the newest suitable release from a Forgejo releases list.
+    fn parse_releases(&self, releases: &[Value]) -> Result<Option<UpdateInfo>, UpdateError> {
+        self.parse_releases_for_target(releases, std::env::consts::OS, std::env::consts::ARCH)
     }
 
-    /// Parse a release for an explicit platform target.
-    ///
-    /// Keeping the target explicit makes the published artifact contract
-    /// testable on any CI host instead of relying on substring heuristics for
-    /// the host that happens to run the test.
-    fn parse_release_for_target(
+    /// Select the newest release containing an asset for an explicit platform
+    /// target. Patch releases may publish `linux-x86_64` only, so newer
+    /// releases without an asset for `(target_os, target_arch)` are skipped.
+    fn parse_releases_for_target(
         &self,
-        release: &Value,
+        releases: &[Value],
         target_os: &str,
         target_arch: &str,
     ) -> Result<Option<UpdateInfo>, UpdateError> {
-        let tag_name = release["tag_name"]
-            .as_str()
-            .ok_or_else(|| UpdateError::Json("Missing tag_name".to_string()))?;
+        let supported = Self::client_asset_name_for("0.0.0", target_os, target_arch).is_some();
+        let mut saw_newer_release = false;
+        let mut best: Option<UpdateInfo> = None;
 
-        let version_str = tag_name.strip_prefix('v').unwrap_or(tag_name);
-        let version =
-            Version::parse(version_str).map_err(|e| UpdateError::Version(e.to_string()))?;
+        for release in releases {
+            if release["draft"].as_bool().unwrap_or(false)
+                || release["prerelease"].as_bool().unwrap_or(false)
+            {
+                continue;
+            }
 
-        if version <= self.current_version {
-            return Ok(None);
+            let Some(tag_name) = release["tag_name"].as_str() else {
+                continue;
+            };
+            let version_str = tag_name.strip_prefix('v').unwrap_or(tag_name);
+            let Ok(version) = Version::parse(version_str) else {
+                continue;
+            };
+
+            if version <= self.current_version {
+                continue;
+            }
+
+            saw_newer_release = true;
+
+            if !supported {
+                continue;
+            }
+
+            let asset_name =
+                Self::client_asset_name_for(version_str, target_os, target_arch).unwrap();
+            let Ok((download_url, size)) = Self::find_asset(release, &asset_name) else {
+                continue;
+            };
+
+            let checksum_url = Self::find_checksum_asset(release);
+            let release_notes = release["body"].as_str().unwrap_or("").to_string();
+            let name = release["name"].as_str().unwrap_or(tag_name).to_string();
+            let prerelease = release["prerelease"].as_bool().unwrap_or(false);
+
+            let candidate = UpdateInfo {
+                version: version_str.to_string(),
+                semver: version,
+                download_url,
+                asset_name,
+                checksum_url,
+                size,
+                release_notes,
+                name,
+                prerelease,
+            };
+
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate.semver > current.semver)
+            {
+                best = Some(candidate);
+            }
         }
 
-        let asset_name = Self::client_asset_name_for(target_os, target_arch).ok_or_else(|| {
-            UpdateError::UnsupportedPlatform {
-                os: target_os.to_string(),
-                arch: target_arch.to_string(),
-            }
-        })?;
-        let (download_url, size) = Self::find_asset(release, asset_name)?;
+        if !supported {
+            return if saw_newer_release {
+                Err(UpdateError::UnsupportedPlatform {
+                    os: target_os.to_string(),
+                    arch: target_arch.to_string(),
+                })
+            } else {
+                Ok(None)
+            };
+        }
 
-        // Look for checksum file
-        let checksum_url = Self::find_checksum_asset(release, asset_name);
-
-        let release_notes = release["body"].as_str().unwrap_or("").to_string();
-
-        let name = release["name"].as_str().unwrap_or(tag_name).to_string();
-
-        let prerelease = release["prerelease"].as_bool().unwrap_or(false);
-
-        Ok(Some(UpdateInfo {
-            version: version_str.to_string(),
-            semver: version,
-            download_url,
-            asset_name: asset_name.to_string(),
-            checksum_url,
-            size,
-            release_notes,
-            name,
-            prerelease,
-        }))
+        Ok(best)
     }
 
     /// Find the appropriate release asset for the current platform
@@ -234,15 +385,12 @@ impl Updater {
         Err(UpdateError::NoAssetFound)
     }
 
-    /// Find the checksum asset if available
-    fn find_checksum_asset(release: &Value, asset_name: &str) -> Option<String> {
+    /// Find the release's single `SHA256SUMS` asset if present.
+    fn find_checksum_asset(release: &Value) -> Option<String> {
         let assets = release["assets"].as_array()?;
-        let expected_name = format!("{asset_name}.sha256");
 
         for asset in assets {
-            let name = asset["name"].as_str().unwrap_or("");
-
-            if name == expected_name {
+            if asset["name"].as_str() == Some("SHA256SUMS") {
                 return asset["browser_download_url"]
                     .as_str()
                     .map(|s| s.to_string());
@@ -252,24 +400,24 @@ impl Updater {
         None
     }
 
-    /// Exact client archive name published by the release workflow.
-    fn client_asset_name_for(target_os: &str, target_arch: &str) -> Option<&'static str> {
+    /// Exact client archive name published for a release version and target.
+    fn client_asset_name_for(version: &str, target_os: &str, target_arch: &str) -> Option<String> {
         match (target_os, target_arch) {
-            ("linux", "x86_64") => Some("cterm-linux-x86_64.tar.gz"),
-            ("linux", "aarch64") => Some("cterm-linux-arm64.tar.gz"),
-            ("macos", "x86_64" | "aarch64") => Some("cterm-macos-universal.tar.gz"),
-            ("windows", "x86_64") => Some("cterm-windows-x86_64.zip"),
+            ("linux", "x86_64") => Some(format!("cterm-v{version}-linux-x86_64.tar.gz")),
+            ("linux", "aarch64") => Some(format!("cterm-v{version}-linux-arm64.tar.gz")),
+            ("macos", "aarch64") => Some(format!("cterm-v{version}-macos-arm64.tar.gz")),
+            ("macos", "x86_64") => Some(format!("cterm-v{version}-macos-x86_64.tar.gz")),
+            ("windows", "x86_64") => Some(format!("cterm-v{version}-windows-x86_64.zip")),
             _ => None,
         }
     }
 
-    fn client_asset_name() -> Result<&'static str, UpdateError> {
-        Self::client_asset_name_for(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
-            UpdateError::UnsupportedPlatform {
+    fn client_asset_name(version: &str) -> Result<String, UpdateError> {
+        Self::client_asset_name_for(version, std::env::consts::OS, std::env::consts::ARCH)
+            .ok_or_else(|| UpdateError::UnsupportedPlatform {
                 os: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
-            }
-        })
+            })
     }
 
     /// Download the update to a temporary file
@@ -284,7 +432,11 @@ impl Updater {
     where
         F: FnMut(u64, u64),
     {
-        let expected_asset = Self::client_asset_name()?;
+        if is_package_managed() {
+            return Err(UpdateError::SelfUpdateDisabled);
+        }
+
+        let expected_asset = Self::client_asset_name(&info.version)?;
         if info.asset_name != expected_asset {
             return Err(UpdateError::NoAssetFound);
         }
@@ -349,9 +501,15 @@ impl Updater {
     /// relaunched process can resolve matching release components before
     /// consulting `PATH`.
     #[cfg(target_os = "linux")]
-    pub fn prepare_linux_update(archive_path: &Path) -> Result<PathBuf, UpdateError> {
-        let asset_name = Self::client_asset_name()?;
-        Self::prepare_linux_update_for_asset(archive_path, asset_name)
+    pub fn prepare_linux_update(
+        archive_path: &Path,
+        info: &UpdateInfo,
+    ) -> Result<PathBuf, UpdateError> {
+        let expected_asset = Self::client_asset_name(&info.version)?;
+        if info.asset_name != expected_asset {
+            return Err(UpdateError::NoAssetFound);
+        }
+        Self::prepare_linux_update_for_asset(archive_path, &info.asset_name)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -513,22 +671,78 @@ impl Updater {
         Ok(new_binary)
     }
 
-    /// Verify the downloaded file against its SHA256 checksum
+    /// Extract the expected lowercase SHA-256 hex digest for `asset_name` from
+    /// a release's `SHA256SUMS` file.
+    pub fn parse_sha256sums(contents: &str, asset_name: &str) -> Result<String, UpdateError> {
+        let mut found: Option<String> = None;
+
+        for raw_line in contents.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((hash, rest)) = line.split_once(|c: char| c.is_ascii_whitespace()) else {
+                continue;
+            };
+            let filename = rest
+                .trim_start()
+                .strip_prefix('*')
+                .unwrap_or(rest.trim_start());
+            let filename = filename.strip_prefix("./").unwrap_or(filename);
+            if filename != asset_name {
+                continue;
+            }
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(UpdateError::Json(format!(
+                    "Invalid SHA-256 checksum for {asset_name} in SHA256SUMS"
+                )));
+            }
+            let lower = hash.to_ascii_lowercase();
+            if let Some(prev) = &found {
+                if prev != &lower {
+                    return Err(UpdateError::Json(format!(
+                        "Conflicting SHA-256 entries for {asset_name} in SHA256SUMS"
+                    )));
+                }
+            } else {
+                found = Some(lower);
+            }
+        }
+
+        found.ok_or_else(|| {
+            UpdateError::Json(format!("Checksum for {asset_name} not found in SHA256SUMS"))
+        })
+    }
+
+    /// Verify `file_path` against the entry for `asset_name` inside `sha256sums`.
+    pub fn verify_with_sha256sums(
+        file_path: &Path,
+        asset_name: &str,
+        sha256sums: &str,
+    ) -> Result<bool, UpdateError> {
+        let expected_hash = Self::parse_sha256sums(sha256sums, asset_name)?;
+        if Self::verify_hash(file_path, &expected_hash)? {
+            Ok(true)
+        } else {
+            Err(UpdateError::ChecksumMismatch)
+        }
+    }
+
+    /// Verify the downloaded file against the release's `SHA256SUMS` file.
     ///
     /// # Arguments
     /// * `file_path` - Path to the downloaded file
-    /// * `info` - Update information containing checksum URL
+    /// * `info` - Update information containing the `SHA256SUMS` URL
     ///
     /// # Returns
-    /// `Ok(true)` if verification passed, `Ok(false)` if no checksum available,
-    /// `Err` on verification failure
+    /// `Ok(true)` if verification passed, `Err` if `SHA256SUMS` is missing,
+    /// lacks an entry for the asset, or the digest does not match.
     pub fn verify(&self, file_path: &Path, info: &UpdateInfo) -> Result<bool, UpdateError> {
-        let checksum_url = match &info.checksum_url {
-            Some(url) => url,
-            None => return Ok(false), // No checksum available
-        };
+        let checksum_url = info
+            .checksum_url
+            .as_deref()
+            .ok_or_else(|| UpdateError::Json("Release is missing SHA256SUMS".to_string()))?;
 
-        // Download checksum file
         let response = self.get(checksum_url)?.send()?;
 
         if response.status >= 400 {
@@ -539,25 +753,7 @@ impl Updater {
         }
 
         let checksum_text = response.text()?;
-
-        // Parse expected checksum (format: "hash  filename" or just "hash")
-        let expected_hash = checksum_text
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| UpdateError::Json("Invalid checksum format".to_string()))?
-            .to_lowercase();
-
-        // Calculate actual hash
-        let file_data = std::fs::read(file_path)?;
-        let mut hasher = Sha256::new();
-        hasher.update(&file_data);
-        let actual_hash = crate::transfer_bypass::hex_lower(&hasher.finalize());
-
-        if actual_hash != expected_hash {
-            return Err(UpdateError::ChecksumMismatch);
-        }
-
-        Ok(true)
+        Self::verify_with_sha256sums(file_path, &info.asset_name, &checksum_text)
     }
 
     /// Verify a file against an expected SHA256 hash
@@ -576,49 +772,43 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const RELEASE_VERSION: &str = "0.0.20";
     const RELEASE_TARGETS: [(&str, &str, &str); 5] = [
-        ("linux", "x86_64", "cterm-linux-x86_64.tar.gz"),
-        ("linux", "aarch64", "cterm-linux-arm64.tar.gz"),
-        ("macos", "x86_64", "cterm-macos-universal.tar.gz"),
-        ("macos", "aarch64", "cterm-macos-universal.tar.gz"),
-        ("windows", "x86_64", "cterm-windows-x86_64.zip"),
+        ("linux", "x86_64", "cterm-v0.0.20-linux-x86_64.tar.gz"),
+        ("linux", "aarch64", "cterm-v0.0.20-linux-arm64.tar.gz"),
+        ("macos", "aarch64", "cterm-v0.0.20-macos-arm64.tar.gz"),
+        ("macos", "x86_64", "cterm-v0.0.20-macos-x86_64.tar.gz"),
+        ("windows", "x86_64", "cterm-v0.0.20-windows-x86_64.zip"),
     ];
 
-    fn synthetic_release(client_asset: &str, include_client: bool) -> Value {
-        let daemon_asset = client_asset.replacen("cterm-", "ctermd-", 1);
-        let daemon_checksum = format!("{daemon_asset}.sha256");
-        let client_checksum = format!("{client_asset}.sha256");
-        let mut assets = vec![
-            json!({
+    fn synthetic_release(version: &str, client_assets: &[&str], include_sums: bool) -> Value {
+        let mut assets = Vec::new();
+        for client_asset in client_assets {
+            let daemon_asset = client_asset.replacen("cterm-", "ctermd-", 1);
+            assets.push(json!({
                 "name": daemon_asset,
-                "browser_download_url": "https://example.invalid/daemon",
+                "browser_download_url": format!("https://example.invalid/v{version}/{daemon_asset}"),
                 "size": 11
-            }),
-            json!({
-                "name": daemon_checksum,
-                "browser_download_url": "https://example.invalid/daemon.sha256",
-                "size": 64
-            }),
-        ];
-        if include_client {
-            assets.extend([
-                json!({
-                    "name": client_checksum,
-                    "browser_download_url": "https://example.invalid/client.sha256",
-                    "size": 64
-                }),
-                json!({
-                    "name": client_asset,
-                    "browser_download_url": "https://example.invalid/client",
-                    "size": 42
-                }),
-            ]);
+            }));
+            assets.push(json!({
+                "name": client_asset,
+                "browser_download_url": format!("https://example.invalid/v{version}/{client_asset}"),
+                "size": 42
+            }));
+        }
+        if include_sums {
+            assets.push(json!({
+                "name": "SHA256SUMS",
+                "browser_download_url": format!("https://example.invalid/v{version}/SHA256SUMS"),
+                "size": 128
+            }));
         }
 
         json!({
-            "tag_name": "v0.0.20",
-            "name": "cterm 0.0.20",
+            "tag_name": format!("v{version}"),
+            "name": format!("cterm {version}"),
             "body": "release notes",
+            "draft": false,
             "prerelease": false,
             "assets": assets
         })
@@ -630,22 +820,90 @@ mod tests {
 
         for (target_os, target_arch, expected_asset) in RELEASE_TARGETS {
             assert_eq!(
-                Updater::client_asset_name_for(target_os, target_arch),
+                Updater::client_asset_name_for(RELEASE_VERSION, target_os, target_arch).as_deref(),
                 Some(expected_asset)
             );
-            let release = synthetic_release(expected_asset, true);
+            let release = synthetic_release(RELEASE_VERSION, &[expected_asset], true);
             let info = updater
-                .parse_release_for_target(&release, target_os, target_arch)
+                .parse_releases_for_target(&[release], target_os, target_arch)
                 .unwrap()
                 .unwrap();
             assert_eq!(info.asset_name, expected_asset);
-            assert_eq!(info.download_url, "https://example.invalid/client");
+            assert!(!info.asset_name.contains("universal"));
+            assert_eq!(
+                info.download_url,
+                format!("https://example.invalid/v{RELEASE_VERSION}/{expected_asset}")
+            );
             assert_eq!(
                 info.checksum_url.as_deref(),
-                Some("https://example.invalid/client.sha256")
+                Some("https://example.invalid/v0.0.20/SHA256SUMS")
             );
             assert_eq!(info.size, 42);
         }
+    }
+
+    #[test]
+    fn patch_release_with_linux_x86_64_only_falls_back_to_newest_matching_release() {
+        let patch = synthetic_release("0.1.1", &["cterm-v0.1.1-linux-x86_64.tar.gz"], true);
+        let full = synthetic_release(
+            "0.1.0",
+            &[
+                "cterm-v0.1.0-linux-x86_64.tar.gz",
+                "cterm-v0.1.0-linux-arm64.tar.gz",
+                "cterm-v0.1.0-macos-arm64.tar.gz",
+                "cterm-v0.1.0-macos-x86_64.tar.gz",
+                "cterm-v0.1.0-windows-x86_64.zip",
+            ],
+            true,
+        );
+        let mut draft = synthetic_release("9.9.9", &["cterm-v9.9.9-macos-arm64.tar.gz"], true);
+        draft["draft"] = json!(true);
+        let mut prerelease = synthetic_release("2.0.0", &["cterm-v2.0.0-macos-arm64.tar.gz"], true);
+        prerelease["prerelease"] = json!(true);
+
+        let releases = vec![draft, prerelease, patch, full];
+        let updater = Updater::new("example/cterm", "0.0.20").unwrap();
+
+        let linux = updater
+            .parse_releases_for_target(&releases, "linux", "x86_64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(linux.version, "0.1.1");
+        assert_eq!(linux.asset_name, "cterm-v0.1.1-linux-x86_64.tar.gz");
+
+        for (os, arch, expected) in [
+            ("linux", "aarch64", "cterm-v0.1.0-linux-arm64.tar.gz"),
+            ("macos", "aarch64", "cterm-v0.1.0-macos-arm64.tar.gz"),
+            ("macos", "x86_64", "cterm-v0.1.0-macos-x86_64.tar.gz"),
+            ("windows", "x86_64", "cterm-v0.1.0-windows-x86_64.zip"),
+        ] {
+            let info = updater
+                .parse_releases_for_target(&releases, os, arch)
+                .unwrap()
+                .unwrap();
+            assert_eq!(info.version, "0.1.0");
+            assert_eq!(info.asset_name, expected);
+        }
+
+        let already_current_macos = Updater::new("example/cterm", "0.1.0").unwrap();
+        assert!(already_current_macos
+            .parse_releases_for_target(&releases, "macos", "aarch64")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn releases_list_picks_highest_semver_regardless_of_api_order() {
+        let older = synthetic_release("0.2.0", &["cterm-v0.2.0-linux-x86_64.tar.gz"], true);
+        let newer = synthetic_release("0.10.0", &["cterm-v0.10.0-linux-x86_64.tar.gz"], true);
+        let updater = Updater::new("example/cterm", "0.1.0").unwrap();
+
+        let info = updater
+            .parse_releases_for_target(&[older, newer], "linux", "x86_64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.version, "0.10.0");
+        assert_eq!(info.asset_name, "cterm-v0.10.0-linux-x86_64.tar.gz");
     }
 
     #[test]
@@ -653,73 +911,189 @@ mod tests {
         let updater = Updater::new("example/cterm", "0.0.19").unwrap();
 
         for (target_os, target_arch, expected_asset) in RELEASE_TARGETS {
-            let release = synthetic_release(expected_asset, false);
-            assert!(matches!(
-                updater.parse_release_for_target(&release, target_os, target_arch),
-                Err(UpdateError::NoAssetFound)
-            ));
+            let daemon_asset = expected_asset.replacen("cterm-", "ctermd-", 1);
+            let release = json!({
+                "tag_name": format!("v{RELEASE_VERSION}"),
+                "name": format!("cterm {RELEASE_VERSION}"),
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": daemon_asset,
+                        "browser_download_url": "https://example.invalid/daemon",
+                        "size": 11
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": "https://example.invalid/SHA256SUMS",
+                        "size": 64
+                    }
+                ]
+            });
+            assert!(updater
+                .parse_releases_for_target(&[release], target_os, target_arch)
+                .unwrap()
+                .is_none());
         }
     }
 
     #[test]
     fn unsupported_release_targets_fail_explicitly() {
         let updater = Updater::new("example/cterm", "0.0.19").unwrap();
-        let release = synthetic_release("cterm-freebsd-x86_64.tar.gz", true);
+        let release = synthetic_release(
+            RELEASE_VERSION,
+            &["cterm-v0.0.20-freebsd-x86_64.tar.gz"],
+            true,
+        );
         assert!(matches!(
-            updater.parse_release_for_target(&release, "freebsd", "x86_64"),
+            updater.parse_releases_for_target(&[release], "freebsd", "x86_64"),
             Err(UpdateError::UnsupportedPlatform { .. })
         ));
     }
 
     #[test]
     fn unsupported_release_targets_can_still_report_the_current_version() {
-        let updater = Updater::new("example/cterm", "0.0.20").unwrap();
-        let release = synthetic_release("cterm-freebsd-x86_64.tar.gz", true);
+        let updater = Updater::new("example/cterm", RELEASE_VERSION).unwrap();
+        let release = synthetic_release(
+            RELEASE_VERSION,
+            &["cterm-v0.0.20-freebsd-x86_64.tar.gz"],
+            true,
+        );
         assert!(updater
-            .parse_release_for_target(&release, "freebsd", "x86_64")
+            .parse_releases_for_target(&[release], "freebsd", "x86_64")
             .unwrap()
             .is_none());
     }
 
     #[test]
-    fn forgejo_latest_release_shape_parses() {
-        // Sample answer shaped like GET /api/v1/repos/{owner}/{repo}/releases/latest
-        // on a Forgejo forge (GitHub-like fields). No network involved.
-        let release = json!({
+    fn forgejo_releases_shape_parses_and_uses_sha256sums() {
+        let releases = vec![json!({
             "tag_name": "v0.0.21",
             "name": "cterm 0.0.21",
             "body": "notes",
+            "draft": false,
             "prerelease": false,
             "assets": [
                 {
-                    "name": "cterm-linux-x86_64.tar.gz",
-                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-linux-x86_64.tar.gz",
+                    "name": "cterm-v0.0.21-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-v0.0.21-linux-x86_64.tar.gz",
                     "size": 100
                 },
                 {
-                    "name": "cterm-linux-x86_64.tar.gz.sha256",
-                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-linux-x86_64.tar.gz.sha256",
+                    "name": "cterm-v0.0.21-linux-x86_64.tar.gz.sha256",
+                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-v0.0.21-linux-x86_64.tar.gz.sha256",
                     "size": 65
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/SHA256SUMS",
+                    "size": 180
                 }
             ]
-        });
+        })];
         let updater = Updater::new(CTERM_REPOSITORY, "0.0.20").unwrap();
         let info = updater
-            .parse_release_for_target(&release, "linux", "x86_64")
+            .parse_releases_for_target(&releases, "linux", "x86_64")
             .unwrap()
             .unwrap();
         assert_eq!(info.version, "0.0.21");
-        assert_eq!(info.asset_name, "cterm-linux-x86_64.tar.gz");
-        assert!(info.download_url.contains("cterm-linux-x86_64.tar.gz"));
+        assert_eq!(info.asset_name, "cterm-v0.0.21-linux-x86_64.tar.gz");
+        assert_eq!(
+            info.checksum_url.as_deref(),
+            Some("https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/SHA256SUMS")
+        );
         assert_eq!(info.size, 100);
         assert_eq!(
-            updater.latest_release_url(),
-            "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases/latest"
+            updater.releases_url(),
+            "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases?draft=false&pre-release=false&limit=50"
         );
         assert_eq!(
             updater.releases_page_url(),
             "https://git.corbet.ch/corbet-fsl/cterm/releases"
         );
+    }
+
+    #[test]
+    fn sha256sums_parsing_and_verification() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("cterm-v0.1.0-linux-x86_64.tar.gz");
+        std::fs::write(&file_path, b"test content").unwrap();
+        let good = "6ae8a75555209fd6c44157c0aed8016e763ff435a19cf186f76863140143ff72";
+        let other = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let sums = format!(
+            "{other}  ctermd-v0.1.0-linux-x86_64.tar.gz\n\
+             {}  cterm-v0.1.0-linux-x86_64.tar.gz\n",
+            good.to_ascii_uppercase()
+        );
+        assert!(Updater::verify_with_sha256sums(
+            &file_path,
+            "cterm-v0.1.0-linux-x86_64.tar.gz",
+            &sums
+        )
+        .unwrap());
+
+        let binary_mode = format!("{good} *./cterm-v0.1.0-linux-x86_64.tar.gz\r\n");
+        assert!(Updater::verify_with_sha256sums(
+            &file_path,
+            "cterm-v0.1.0-linux-x86_64.tar.gz",
+            &binary_mode
+        )
+        .unwrap());
+
+        let wrong_sums = format!("{other}  cterm-v0.1.0-linux-x86_64.tar.gz\n");
+        assert!(matches!(
+            Updater::verify_with_sha256sums(
+                &file_path,
+                "cterm-v0.1.0-linux-x86_64.tar.gz",
+                &wrong_sums
+            ),
+            Err(UpdateError::ChecksumMismatch)
+        ));
+
+        assert!(Updater::parse_sha256sums(&sums, "cterm-v0.1.0-macos-arm64.tar.gz").is_err());
+        assert!(Updater::parse_sha256sums(
+            "notahash  cterm-v0.1.0-linux-x86_64.tar.gz\n",
+            "cterm-v0.1.0-linux-x86_64.tar.gz"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn package_managed_detection_handles_nix_store_and_dir_permissions() {
+        assert!(is_package_managed_path(Path::new(
+            "/nix/store/00000000000000000000000000000000-cterm-0.1.0/bin/cterm"
+        )));
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let writable_exe = temp_dir.path().join("cterm");
+        std::fs::write(&writable_exe, b"bin").unwrap();
+        assert!(!is_package_managed_path(&writable_exe));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let link_in_writable = temp_dir.path().join("cterm-nix-link");
+            symlink(
+                "/nix/store/00000000000000000000000000000000-cterm-0.1.0/bin/cterm",
+                &link_in_writable,
+            )
+            .unwrap();
+            assert!(is_package_managed_path(&link_in_writable));
+
+            // Only assert non-writable directory when not running as root.
+            if unsafe { libc::geteuid() } != 0 {
+                let ro_dir = temp_dir.path().join("ro-bin");
+                std::fs::create_dir(&ro_dir).unwrap();
+                let ro_exe = ro_dir.join("cterm");
+                std::fs::write(&ro_exe, b"bin").unwrap();
+                std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+                let managed = is_package_managed_path(&ro_exe);
+                std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                assert!(managed);
+            }
+        }
     }
 
     #[test]
@@ -761,6 +1135,9 @@ mod tests {
         Directory,
     }
 
+    const LINUX_BUNDLE: &str = "cterm-v0.0.20-linux-x86_64";
+    const LINUX_ARCHIVE: &str = "cterm-v0.0.20-linux-x86_64.tar.gz";
+
     fn write_linux_update_archive(
         path: &Path,
         include_daemon: bool,
@@ -792,19 +1169,27 @@ mod tests {
         let file = std::fs::File::create(path).unwrap();
         let encoder = GzEncoder::new(file, Compression::default());
         let mut builder = Builder::new(encoder);
-        append(&mut builder, "cterm-linux-x86_64/cterm", b"client binary");
+        append(
+            &mut builder,
+            &format!("{LINUX_BUNDLE}/cterm"),
+            b"client binary",
+        );
         if include_daemon {
-            append(&mut builder, "cterm-linux-x86_64/ctermd", b"daemon binary");
+            append(
+                &mut builder,
+                &format!("{LINUX_BUNDLE}/ctermd"),
+                b"daemon binary",
+            );
         }
         match plugin_host {
             PluginHostArchiveEntry::Regular => append(
                 &mut builder,
-                "cterm-linux-x86_64/cterm-plugin-host",
+                &format!("{LINUX_BUNDLE}/cterm-plugin-host"),
                 b"plugin host binary",
             ),
             PluginHostArchiveEntry::Missing => {}
             PluginHostArchiveEntry::Directory => {
-                append_directory(&mut builder, "cterm-linux-x86_64/cterm-plugin-host")
+                append_directory(&mut builder, &format!("{LINUX_BUNDLE}/cterm-plugin-host"))
             }
         }
         let encoder = builder.into_inner().unwrap();
@@ -814,11 +1199,10 @@ mod tests {
     #[test]
     fn linux_update_preparation_returns_all_release_binaries_with_executable_permissions() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let archive = temp_dir.path().join("cterm-linux-x86_64.tar.gz");
+        let archive = temp_dir.path().join(LINUX_ARCHIVE);
         write_linux_update_archive(&archive, true, PluginHostArchiveEntry::Regular);
 
-        let binary =
-            Updater::prepare_linux_update_for_asset(&archive, "cterm-linux-x86_64.tar.gz").unwrap();
+        let binary = Updater::prepare_linux_update_for_asset(&archive, LINUX_ARCHIVE).unwrap();
         assert_eq!(std::fs::read(&binary).unwrap(), b"client binary");
         assert_eq!(
             std::fs::read(binary.with_file_name("ctermd")).unwrap(),
@@ -848,33 +1232,30 @@ mod tests {
     #[test]
     fn linux_update_preparation_rejects_archive_without_daemon() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let archive = temp_dir.path().join("cterm-linux-x86_64.tar.gz");
+        let archive = temp_dir.path().join(LINUX_ARCHIVE);
         write_linux_update_archive(&archive, false, PluginHostArchiveEntry::Regular);
 
-        let error = Updater::prepare_linux_update_for_asset(&archive, "cterm-linux-x86_64.tar.gz")
-            .unwrap_err();
+        let error = Updater::prepare_linux_update_for_asset(&archive, LINUX_ARCHIVE).unwrap_err();
         assert!(error.to_string().contains("ctermd missing"));
     }
 
     #[test]
     fn linux_update_preparation_rejects_archive_without_plugin_host() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let archive = temp_dir.path().join("cterm-linux-x86_64.tar.gz");
+        let archive = temp_dir.path().join(LINUX_ARCHIVE);
         write_linux_update_archive(&archive, true, PluginHostArchiveEntry::Missing);
 
-        let error = Updater::prepare_linux_update_for_asset(&archive, "cterm-linux-x86_64.tar.gz")
-            .unwrap_err();
+        let error = Updater::prepare_linux_update_for_asset(&archive, LINUX_ARCHIVE).unwrap_err();
         assert!(error.to_string().contains("cterm-plugin-host missing"));
     }
 
     #[test]
     fn linux_update_preparation_rejects_non_regular_plugin_host() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let archive = temp_dir.path().join("cterm-linux-x86_64.tar.gz");
+        let archive = temp_dir.path().join(LINUX_ARCHIVE);
         write_linux_update_archive(&archive, true, PluginHostArchiveEntry::Directory);
 
-        let error = Updater::prepare_linux_update_for_asset(&archive, "cterm-linux-x86_64.tar.gz")
-            .unwrap_err();
+        let error = Updater::prepare_linux_update_for_asset(&archive, LINUX_ARCHIVE).unwrap_err();
         assert!(error
             .to_string()
             .contains("cterm-plugin-host in update archive is not a regular file"));

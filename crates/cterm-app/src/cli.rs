@@ -263,10 +263,17 @@ impl Args {
             .map_err(|error| format!("managed daemon preflight failed: {error}"))
     }
 
-    /// Managed products own their update pipeline and never expose cterm's
-    /// upstream updater.
+    /// Managed products and package-manager-owned installations (for example
+    /// under `/nix/store` or in a non-writable directory) never expose cterm's
+    /// self-updater.
     pub fn updater_enabled(&self) -> bool {
-        !self.managed
+        !self.managed && crate::upgrade::self_update_enabled()
+    }
+
+    /// Same check as [`Self::updater_enabled`], evaluated against an explicit
+    /// executable path for tests.
+    pub fn updater_enabled_for_exe(&self, exe: &std::path::Path) -> bool {
+        !self.managed && !crate::upgrade::is_package_managed_path(exe)
     }
 
     pub fn env_pairs(&self) -> Vec<(String, String)> {
@@ -657,5 +664,31 @@ mod tests {
         ])
         .unwrap();
         assert!(args.managed_runtime(&ui).is_err());
+    }
+
+    #[test]
+    fn updater_disabled_when_package_managed() {
+        let args = Args::try_parse_from(["cterm"]).unwrap();
+        assert!(!args.updater_enabled_for_exe(std::path::Path::new(
+            "/nix/store/00000000000000000000000000000000-cterm-0.1.0/bin/cterm"
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        let writable_exe = dir.path().join("cterm");
+        std::fs::write(&writable_exe, b"bin").unwrap();
+        assert!(args.updater_enabled_for_exe(&writable_exe));
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = dir.path().join("ro");
+            std::fs::create_dir(&ro_dir).unwrap();
+            let ro_exe = ro_dir.join("cterm");
+            std::fs::write(&ro_exe, b"bin").unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let enabled = args.updater_enabled_for_exe(&ro_exe);
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!enabled);
+        }
     }
 }

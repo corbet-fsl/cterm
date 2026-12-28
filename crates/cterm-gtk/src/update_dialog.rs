@@ -360,7 +360,7 @@ where
             let updater = Updater::new(CTERM_GITHUB_REPOSITORY, CURRENT_VERSION)?;
             let archive_path = updater.download(&info, on_progress)?;
             updater.verify(&archive_path, &info)?;
-            let binary_path = Updater::prepare_linux_update(&archive_path)?;
+            let binary_path = Updater::prepare_linux_update(&archive_path, &info)?;
             if let Err(error) = std::fs::remove_file(&archive_path) {
                 log::warn!(
                     "Failed to remove downloaded update archive {}: {error}",

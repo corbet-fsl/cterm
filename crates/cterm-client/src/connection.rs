@@ -52,7 +52,8 @@ fn parse_ssh_host(input: &str) -> (String, Option<u16>) {
 /// The script:
 /// 1. Checks if `ctermd` is in PATH or at `~/.local/bin/ctermd`
 /// 2. If found, checks if daemon is already running (socket exists) — if so, just prints path
-/// 3. If binary not found, detects the platform and downloads the latest release
+/// 3. If binary not found, detects the platform and downloads the newest Forgejo release
+///    that provides an archive for this platform, verified against `SHA256SUMS`
 /// 4. Starts the daemon (daemonizes, returns immediately)
 /// 5. Prints the socket path
 #[cfg(unix)]
@@ -76,10 +77,13 @@ if [ -z "$CTERMD" ]; then
   ARCH=$(uname -m)
   case "$(uname -s)" in
     Linux) case "$ARCH" in
-      x86_64) ASSET=ctermd-linux-x86_64;;
-      aarch64) ASSET=ctermd-linux-arm64;;
+      x86_64) PLATFORM=linux-x86_64;;
+      aarch64) PLATFORM=linux-arm64;;
       *) echo "Unsupported architecture: $ARCH" >&2; exit 1;; esac;;
-    Darwin) ASSET=ctermd-macos-universal;;
+    Darwin) case "$ARCH" in
+      arm64|aarch64) PLATFORM=macos-arm64;;
+      x86_64) PLATFORM=macos-x86_64;;
+      *) echo "Unsupported architecture: $ARCH" >&2; exit 1;; esac;;
     *) echo "Unsupported OS: $(uname -s)" >&2; exit 1;;
   esac
   fetch() {{
@@ -92,74 +96,241 @@ if [ -z "$CTERMD" ]; then
       exit 1
     fi
   }}
-  extract_url() {{
-    NAME="$1"
+  select_release() {{
+    PLAT="$1"
     if command -v jq >/dev/null 2>&1; then
-      jq -r --arg name "$NAME" '.assets[]? | select(.name == $name) | .browser_download_url // empty' | head -n 1
+      jq -r --arg plat "$PLAT" '
+        [ .[]?
+          | select((.draft // false) == false and (.prerelease // false) == false)
+          | (.tag_name // "") as $tag
+          | select($tag | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+          | ($tag | ltrimstr("v")) as $ver
+          | ("ctermd-v" + $ver + "-" + $plat) as $stem
+          | ($stem + ".tar.gz") as $file
+          | ([.assets[]? | select(.name == $file) | .browser_download_url // empty][0]) as $url
+          | ([.assets[]? | select(.name == "SHA256SUMS") | .browser_download_url // empty][0]) as $sum
+          | select($url != null and $url != "" and $sum != null and $sum != "")
+          | {{ ver: ($ver | split(".") | map(tonumber)), stem: $stem, url: $url, sum: $sum }}
+        ]
+        | sort_by(.ver)
+        | last
+        | if . then "\(.stem)\t\(.url)\t\(.sum)" else empty end
+      '
     elif command -v python3 >/dev/null 2>&1; then
-      python3 -c 'import json, sys; target = sys.argv[1]; data = json.load(sys.stdin); print(next((a.get("browser_download_url", "") for a in (data.get("assets") or []) if a.get("name") == target), ""))' "$NAME"
+      python3 -c '
+import json, re, sys
+plat = sys.argv[1]
+best = None
+for rel in json.load(sys.stdin) or []:
+    if rel.get("draft") or rel.get("prerelease"):
+        continue
+    tag = rel.get("tag_name") or ""
+    m = re.match(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$", tag)
+    if not m:
+        continue
+    ver = tuple(int(x) for x in m.groups())
+    vstr = f"{{ver[0]}}.{{ver[1]}}.{{ver[2]}}"
+    stem = f"ctermd-v{{vstr}}-{{plat}}"
+    fname = f"{{stem}}.tar.gz"
+    assets = {{a.get("name"): a.get("browser_download_url", "") for a in (rel.get("assets") or [])}}
+    url = assets.get(fname, "")
+    surl = assets.get("SHA256SUMS", "")
+    if url and surl and (best is None or ver > best[0]):
+        best = (ver, stem, url, surl)
+if best:
+    print(f"{{best[1]}}\t{{best[2]}}\t{{best[3]}}")
+' "$PLAT"
     else
-      awk -v target="$NAME" '
-        BEGIN {{ RS = "{{" }}
+      awk -v plat="$PLAT" '
+        function unescape(s,    out, i, c, n) {{
+          out = ""
+          n = length(s)
+          for (i = 1; i <= n; i++) {{
+            c = substr(s, i, 1)
+            if (c == "\\" && i < n) {{
+              i++
+              c = substr(s, i, 1)
+              if (c == "n") out = out "\n"
+              else if (c == "r") out = out "\r"
+              else if (c == "t") out = out "\t"
+              else out = out c
+            }} else {{
+              out = out c
+            }}
+          }}
+          return out
+        }}
+        function reset_rel() {{
+          rel_tag = ""
+          rel_draft = 0
+          rel_pre = 0
+          split("", rel_urls)
+        }}
+        function finish_rel(    vstr, parts, maj, min, pat, stem, fname, url, surl, better) {{
+          if (rel_draft || rel_pre) return
+          if (rel_tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) return
+          vstr = substr(rel_tag, 2)
+          split(vstr, parts, ".")
+          maj = parts[1] + 0
+          min = parts[2] + 0
+          pat = parts[3] + 0
+          stem = "ctermd-v" vstr "-" plat
+          fname = stem ".tar.gz"
+          url = rel_urls[fname]
+          surl = rel_urls["SHA256SUMS"]
+          if (url == "" || surl == "") return
+          better = 0
+          if (!have_best) better = 1
+          else if (maj > best_maj) better = 1
+          else if (maj == best_maj && min > best_min) better = 1
+          else if (maj == best_maj && min == best_min && pat > best_pat) better = 1
+          if (better) {{
+            have_best = 1
+            best_maj = maj; best_min = min; best_pat = pat
+            best_stem = stem; best_url = url; best_sum = surl
+          }}
+        }}
+        function on_val(val, is_str,    k) {{
+          k = (lvl > 0 && kind[lvl] == "o") ? key[lvl] : ""
+          if (lvl == 2 && kind[2] == "o") {{
+            if (k == "tag_name" && is_str) rel_tag = val
+            else if (k == "draft") rel_draft = (val == "true")
+            else if (k == "prerelease") rel_pre = (val == "true")
+          }} else if (lvl == 4 && in_assets && kind[4] == "o") {{
+            if (k == "name" && is_str) asset_name = val
+            else if (k == "browser_download_url" && is_str) asset_url = val
+          }}
+          if (lvl > 0 && kind[lvl] == "o") expect_val[lvl] = 0
+        }}
         {{
-          name = ""
-          url = ""
-          if (match($0, /"name"[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {{
-            s = substr($0, RSTART, RLENGTH)
-            sub(/^"name"[ \t\r\n]*:[ \t\r\n]*"/, "", s)
-            sub(/"$/, "", s)
-            name = s
+          line = $0
+          len = length(line)
+          i = 1
+          while (i <= len) {{
+            c = substr(line, i, 1)
+            if (c == " " || c == "\t" || c == "\r" || c == "\n") {{ i++; continue }}
+            if (c == "{{") {{
+              if (lvl == 1 && kind[1] == "a") reset_rel()
+              else if (lvl == 3 && in_assets && kind[3] == "a") {{ asset_name = ""; asset_url = "" }}
+              lvl++; kind[lvl] = "o"; key[lvl] = ""; expect_val[lvl] = 0
+              i++; continue
+            }}
+            if (c == "}}") {{
+              if (lvl == 2 && kind[2] == "o") finish_rel()
+              else if (lvl == 4 && in_assets && kind[4] == "o") {{
+                if (asset_name != "" && asset_url != "") rel_urls[asset_name] = asset_url
+              }}
+              if (lvl > 0) lvl--
+              if (lvl > 0 && kind[lvl] == "o") expect_val[lvl] = 0
+              i++; continue
+            }}
+            if (c == "[") {{
+              if (lvl == 2 && kind[2] == "o" && key[2] == "assets" && expect_val[2]) in_assets = 1
+              lvl++; kind[lvl] = "a"; key[lvl] = ""; expect_val[lvl] = 0
+              i++; continue
+            }}
+            if (c == "]") {{
+              if (lvl == 3 && in_assets) in_assets = 0
+              if (lvl > 0) lvl--
+              if (lvl > 0 && kind[lvl] == "o") expect_val[lvl] = 0
+              i++; continue
+            }}
+            if (c == ":") {{
+              if (lvl > 0 && kind[lvl] == "o") expect_val[lvl] = 1
+              i++; continue
+            }}
+            if (c == ",") {{
+              if (lvl > 0 && kind[lvl] == "o") {{ key[lvl] = ""; expect_val[lvl] = 0 }}
+              i++; continue
+            }}
+            if (c == "\"") {{
+              start = i + 1; i++
+              raw = ""
+              while (i <= len) {{
+                ch = substr(line, i, 1)
+                if (ch == "\\") {{
+                  raw = raw substr(line, i, 2)
+                  i += 2
+                  continue
+                }}
+                if (ch == "\"") break
+                raw = raw ch
+                i++
+              }}
+              str = unescape(raw)
+              if (lvl > 0 && kind[lvl] == "o" && !expect_val[lvl]) key[lvl] = str
+              else on_val(str, 1)
+              i++; continue
+            }}
+            # bare literal (true, false, null, number)
+            tok = ""
+            while (i <= len) {{
+              ch = substr(line, i, 1)
+              if (ch ~ /[ \t\r\n,}}\]]/) break
+              tok = tok ch
+              i++
+            }}
+            if (tok != "") on_val(tok, 0)
           }}
-          if (match($0, /"browser_download_url"[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {{
-            s = substr($0, RSTART, RLENGTH)
-            sub(/^"browser_download_url"[ \t\r\n]*:[ \t\r\n]*"/, "", s)
-            sub(/"$/, "", s)
-            url = s
-          }}
-          if (name == target && url != "") {{
-            print url
-            exit
-          }}
+        }}
+        END {{
+          if (have_best) print best_stem "\t" best_url "\t" best_sum
         }}
       '
     fi
   }}
-  RELEASE_API="https://{host}/api/v1/repos/{repo}/releases/latest"
-  echo "Resolving latest ctermd release from $RELEASE_API" >&2
-  RELEASE_JSON=$(fetch "$RELEASE_API")
-  ASSET_URL=$(printf '%s' "$RELEASE_JSON" | extract_url "$ASSET.tar.gz")
-  SUM_URL=$(printf '%s' "$RELEASE_JSON" | extract_url "$ASSET.tar.gz.sha256")
+  RELEASE_API="https://{host}/api/v1/repos/{repo}/releases?draft=false&pre-release=false&limit=50"
+  echo "Resolving ctermd release for $PLATFORM from $RELEASE_API" >&2
+  RELEASES_JSON=$(fetch "$RELEASE_API")
+  SELECTED=$(printf '%s' "$RELEASES_JSON" | select_release "$PLATFORM")
+  TAB=$(printf '\t')
+  IFS="$TAB" read -r ASSET_STEM ASSET_URL SUM_URL <<EOF
+$SELECTED
+EOF
+  ASSET_FILE="$ASSET_STEM.tar.gz"
+  if [ -z "$ASSET_STEM" ]; then
+    echo "Could not find a ctermd release for $PLATFORM" >&2
+    exit 1
+  fi
   case "$ASSET_URL" in
     https://*) ;;
-    *) echo "Could not resolve HTTPS browser_download_url for $ASSET.tar.gz" >&2; exit 1;;
+    *) echo "Could not resolve HTTPS browser_download_url for $ASSET_FILE" >&2; exit 1;;
   esac
   case "$SUM_URL" in
     https://*) ;;
-    *) echo "Could not resolve HTTPS browser_download_url for $ASSET.tar.gz.sha256" >&2; exit 1;;
+    *) echo "Could not resolve HTTPS browser_download_url for SHA256SUMS" >&2; exit 1;;
   esac
   DOWNLOAD_DIR=$(mktemp -d)
   trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
   echo "Installing ctermd from $ASSET_URL" >&2
-  fetch "$ASSET_URL" > "$DOWNLOAD_DIR/$ASSET.tar.gz"
-  fetch "$SUM_URL" > "$DOWNLOAD_DIR/$ASSET.tar.gz.sha256"
-  EXPECTED_SUM=$(awk 'NR == 1 {{ print $1 }}' "$DOWNLOAD_DIR/$ASSET.tar.gz.sha256" | tr '[:upper:]' '[:lower:]')
+  fetch "$ASSET_URL" > "$DOWNLOAD_DIR/$ASSET_FILE"
+  fetch "$SUM_URL" > "$DOWNLOAD_DIR/SHA256SUMS"
+  EXPECTED_SUM=$(awk -v target="$ASSET_FILE" '{{
+    sub(/\r$/, "")
+    if (NF < 2) next
+    h = $1
+    sub(/^[0-9a-fA-F]+[ \t]+/, "")
+    sub(/^\*/, "")
+    sub(/^\.\//, "")
+    if ($0 == target) {{ print tolower(h); exit }}
+  }}' "$DOWNLOAD_DIR/SHA256SUMS")
   case "$EXPECTED_SUM" in
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-    *) echo "Invalid SHA-256 checksum for $ASSET.tar.gz" >&2; exit 1;;
+    *) echo "Invalid or missing SHA-256 checksum for $ASSET_FILE in SHA256SUMS" >&2; exit 1;;
   esac
   if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SUM=$(sha256sum "$DOWNLOAD_DIR/$ASSET.tar.gz" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
+    ACTUAL_SUM=$(sha256sum "$DOWNLOAD_DIR/$ASSET_FILE" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
   elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SUM=$(shasum -a 256 "$DOWNLOAD_DIR/$ASSET.tar.gz" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
+    ACTUAL_SUM=$(shasum -a 256 "$DOWNLOAD_DIR/$ASSET_FILE" | awk '{{ print $1 }}' | tr '[:upper:]' '[:lower:]')
   else
     echo "sha256sum or shasum required to verify ctermd" >&2; exit 1
   fi
   if [ "$ACTUAL_SUM" != "$EXPECTED_SUM" ]; then
-    echo "SHA-256 checksum mismatch for $ASSET.tar.gz" >&2
+    echo "SHA-256 checksum mismatch for $ASSET_FILE" >&2
     exit 1
   fi
   mkdir -p "$HOME/.local/bin"
-  tar xzf "$DOWNLOAD_DIR/$ASSET.tar.gz" --strip-components=1 -C "$HOME/.local/bin" "$ASSET/ctermd"
+  tar xzf "$DOWNLOAD_DIR/$ASSET_FILE" --strip-components=1 -C "$HOME/.local/bin" "$ASSET_STEM/ctermd"
   chmod +x "$HOME/.local/bin/ctermd"
   CTERMD="$HOME/.local/bin/ctermd"
   echo "Installed ctermd to $CTERMD" >&2
@@ -506,13 +677,13 @@ impl DaemonConnection {
     /// Connect to a remote ctermd via SSH socket forwarding.
     ///
     /// This:
-    /// 1. Finds ctermd on the remote host, auto-installing from GitHub releases if needed
+    /// 1. Finds ctermd on the remote host, auto-installing from Forgejo releases if needed
     /// 2. Starts the daemon if not already running
     /// 3. Sets up SSH local forwarding (`-L`) to tunnel the remote socket locally
     /// 4. Connects the gRPC client to the local forwarded socket
     ///
-    /// Auto-install detects the remote platform via `uname` and downloads
-    /// the appropriate ctermd binary from the latest GitHub release.
+    /// Auto-install detects the remote platform via `uname` and downloads the
+    /// newest matching ctermd release, verified against `SHA256SUMS`.
     ///
     /// Because ctermd runs as a daemon on the remote with its own Unix socket,
     /// sessions survive SSH disconnects and can be reattached.
@@ -1543,42 +1714,57 @@ mod tests {
     fn remote_setup_downloads_from_product_repository() {
         let script = remote_setup_script();
 
-        assert!(
-            script.contains("https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases/latest")
-        );
+        assert!(script.contains(
+            "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases?draft=false&pre-release=false&limit=50"
+        ));
         assert!(script.contains("browser_download_url"));
-        assert!(script.contains("$ASSET.tar.gz.sha256"));
-        assert!(!script.contains("/releases/latest/assets/"));
+        assert!(script.contains("SHA256SUMS"));
+        assert!(script.contains("macos-arm64"));
+        assert!(script.contains("macos-x86_64"));
+        assert!(!script.contains("/releases/latest"));
+        assert!(!script.contains(".tar.gz.sha256"));
+        assert!(!script.contains("macos-universal"));
         assert!(!script.contains("KarpelesLab/cterm"));
         assert!(!script.contains("github.com/corbet-labs"));
     }
 
     #[cfg(unix)]
-    fn detect_test_ctermd_asset() -> Option<&'static str> {
+    fn detect_test_ctermd_platform() -> Option<&'static str> {
         let os = std::env::consts::OS;
         let arch = std::env::consts::ARCH;
         match (os, arch) {
-            ("linux", "x86_64") => Some("ctermd-linux-x86_64"),
-            ("linux", "aarch64") => Some("ctermd-linux-arm64"),
-            ("macos", _) => Some("ctermd-macos-universal"),
+            ("linux", "x86_64") => Some("linux-x86_64"),
+            ("linux", "aarch64") => Some("linux-arm64"),
+            ("macos", "aarch64") => Some("macos-arm64"),
+            ("macos", "x86_64") => Some("macos-x86_64"),
             _ => None,
         }
     }
 
     #[cfg(unix)]
-    fn run_remote_setup_with_mock_curl(tamper_checksum: bool) -> (std::process::Output, PathBuf) {
+    fn run_remote_setup_with_mock_curl(
+        tamper_checksum: bool,
+        extra_parser: Option<&str>,
+    ) -> (std::process::Output, PathBuf) {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let asset = detect_test_ctermd_asset().expect("supported unix test platform");
+        let platform = detect_test_ctermd_platform().expect("supported unix test platform");
+        let asset = format!("ctermd-v0.10.0-{platform}");
+        let asset_file = format!("{asset}.tar.gz");
+        let other_platform = if platform == "linux-x86_64" {
+            "macos-arm64"
+        } else {
+            "linux-x86_64"
+        };
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let bin = root.path().join("bin");
         let fixtures = root.path().join("fixtures");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(fixtures.join(asset)).unwrap();
+        std::fs::create_dir_all(fixtures.join(&asset)).unwrap();
 
-        let mock_ctermd = fixtures.join(asset).join("ctermd");
+        let mock_ctermd = fixtures.join(&asset).join("ctermd");
         std::fs::write(
             &mock_ctermd,
             "#!/bin/sh\nif [ \"$1\" = \"--print-socket-path\" ]; then echo /tmp/mock-ctermd.sock; fi\n",
@@ -1586,13 +1772,13 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&mock_ctermd, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let archive = fixtures.join(format!("{asset}.tar.gz"));
+        let archive = fixtures.join(&asset_file);
         let tar_status = Command::new("tar")
             .arg("czf")
             .arg(&archive)
             .arg("-C")
             .arg(&fixtures)
-            .arg(asset)
+            .arg(&asset)
             .status()
             .unwrap();
         assert!(tar_status.success(), "tar failed to create test archive");
@@ -1616,29 +1802,77 @@ mod tests {
         if tamper_checksum {
             digest = "0".repeat(64);
         }
-        let sum_file = fixtures.join(format!("{asset}.tar.gz.sha256"));
-        std::fs::write(&sum_file, format!("{digest}  {asset}.tar.gz\n")).unwrap();
+        let sum_file = fixtures.join("SHA256SUMS");
+        let other_digest = "a".repeat(64);
+        std::fs::write(
+            &sum_file,
+            format!("{other_digest}  cterm-v0.10.0-{platform}.tar.gz\n{digest}  {asset_file}\n"),
+        )
+        .unwrap();
 
         let asset_url = format!(
-            "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v1.0.0/{asset}.tar.gz"
+            "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"
         );
-        let sum_url = format!("{asset_url}.sha256");
-        let release_json = format!(
-            r#"{{
-  "tag_name": "v1.0.0",
-  "assets": [
-    {{"name": "unrelated.tar.gz", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v1.0.0/unrelated.tar.gz"}},
-    {{"browser_download_url": "{asset_url}", "name": "{asset}.tar.gz"}},
-    {{"name": "{asset}.tar.gz.sha256", "browser_download_url": "{sum_url}"}}
-  ]
-}}"#
+        let sum_url = "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/SHA256SUMS";
+        let releases_json = format!(
+            r#"[
+  {{
+    "tag_name": "v9.9.9",
+    "draft": true,
+    "prerelease": false,
+    "assets": [
+      {{"name": "ctermd-v9.9.9-{platform}.tar.gz", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v9.9.9/ctermd-v9.9.9-{platform}.tar.gz"}},
+      {{"name": "SHA256SUMS", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v9.9.9/SHA256SUMS"}}
+    ]
+  }},
+  {{
+    "tag_name": "v2.0.0",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {{"name": "ctermd-v2.0.0-{platform}.tar.gz", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v2.0.0/ctermd-v2.0.0-{platform}.tar.gz"}},
+      {{"name": "SHA256SUMS", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v2.0.0/SHA256SUMS"}}
+    ]
+  }},
+  {{
+    "tag_name": "v0.10.1",
+    "draft": false,
+    "prerelease": false,
+    "body": "patch with \"quotes\" and {{braces}}",
+    "author": {{"name": "bot"}},
+    "assets": [
+      {{"name": "ctermd-v0.10.1-{other_platform}.tar.gz", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.1/ctermd-v0.10.1-{other_platform}.tar.gz"}},
+      {{"name": "SHA256SUMS", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.1/SHA256SUMS"}}
+    ]
+  }},
+  {{
+    "tag_name": "v0.2.0",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {{"name": "ctermd-v0.2.0-{platform}.tar.gz", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.2.0/ctermd-v0.2.0-{platform}.tar.gz"}},
+      {{"name": "SHA256SUMS", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.2.0/SHA256SUMS"}}
+    ]
+  }},
+  {{
+    "tag_name": "v0.10.0",
+    "draft": false,
+    "prerelease": false,
+    "body": "full release",
+    "assets": [
+      {{"name": "unrelated.tar.gz", "browser_download_url": "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/unrelated.tar.gz"}},
+      {{"browser_download_url": "{asset_url}", "name": "{asset_file}"}},
+      {{"name": "SHA256SUMS", "browser_download_url": "{sum_url}"}}
+    ]
+  }}
+]"#
         );
-        let release_file = fixtures.join("latest.json");
-        std::fs::write(&release_file, release_json).unwrap();
+        let release_file = fixtures.join("releases.json");
+        std::fs::write(&release_file, releases_json).unwrap();
 
-        // Symlink only basic utilities (no ctermd, no jq, no python3) to exercise the POSIX awk fallback.
+        // Symlink only basic utilities (plus optional extra_parser) to exercise each JSON branch.
         let host_path = std::env::var_os("PATH").unwrap_or_default();
-        for tool in [
+        let mut tools = vec![
             "uname",
             "mkdir",
             "mktemp",
@@ -1652,7 +1886,11 @@ mod tests {
             "gzip",
             "cat",
             "sh",
-        ] {
+        ];
+        if let Some(parser) = extra_parser {
+            tools.push(parser);
+        }
+        for tool in tools {
             for dir in std::env::split_paths(&host_path) {
                 let candidate = dir.join(tool);
                 if candidate.is_file() {
@@ -1670,7 +1908,7 @@ mod tests {
 URL=""
 for arg in "$@"; do URL="$arg"; done
 case "$URL" in
-  "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases/latest") cat "{release}" ;;
+  "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases?draft=false&pre-release=false&limit=50") cat "{release}" ;;
   "{asset_url}") cat "{archive}" ;;
   "{sum_url}") cat "{sum}" ;;
   *) echo "unexpected url: $URL" >&2; exit 22 ;;
@@ -1705,11 +1943,12 @@ esac
 
     #[cfg(unix)]
     #[test]
-    fn remote_setup_resolves_browser_download_url_and_verifies_checksum() {
-        let (output, status) = run_remote_setup_with_mock_curl(false);
+    fn remote_setup_selects_newest_matching_release_and_verifies_sha256sums() {
+        // Always test the POSIX awk fallback (no jq/python3).
+        let (output, status) = run_remote_setup_with_mock_curl(false, None);
         assert!(
             output.status.success(),
-            "script failed: stderr={}",
+            "awk fallback failed: stderr={}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(status, PathBuf::from("installed"));
@@ -1717,12 +1956,27 @@ esac
             String::from_utf8_lossy(&output.stdout).trim(),
             "/tmp/mock-ctermd.sock"
         );
+
+        // Also test jq / python3 branches when available on the host.
+        let host_path = std::env::var_os("PATH").unwrap_or_default();
+        for parser in ["jq", "python3"] {
+            let available = std::env::split_paths(&host_path).any(|d| d.join(parser).is_file());
+            if available {
+                let (output, status) = run_remote_setup_with_mock_curl(false, Some(parser));
+                assert!(
+                    output.status.success(),
+                    "{parser} branch failed: stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(status, PathBuf::from("installed"));
+            }
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn remote_setup_rejects_checksum_mismatch_without_installing() {
-        let (output, status) = run_remote_setup_with_mock_curl(true);
+        let (output, status) = run_remote_setup_with_mock_curl(true, None);
         assert!(
             !output.status.success(),
             "script should fail on bad checksum"
