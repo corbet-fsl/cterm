@@ -2,8 +2,28 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "8361c338401027b207b1eb9168747daffa223bfa9b19dd0a6c723c894df610ed",
+  "manifest_sha256": "5628c27c1b444cc1ec5695f0cab47ddfa589c321ff22d8dab8e58ef9449f9276",
   "jobs": {
+    "cross": {
+      "job": "cross",
+      "scheduler": "forgejo",
+      "checks": [
+        "cross-windows",
+        "cross-macos"
+      ],
+      "workflow": "cross",
+      "command": [
+        "ccid:run-declared-checks"
+      ],
+      "runs_on": "linux",
+      "paths": [
+        "src/**",
+        "crates/**",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "archive_inputs": true
+    },
     "verify": {
       "job": "verify",
       "scheduler": "forgejo",
