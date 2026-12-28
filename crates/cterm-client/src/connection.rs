@@ -16,6 +16,9 @@ use tonic::transport::Channel;
 const CTERM_REPOSITORY: &str = "corbet-fsl/cterm";
 #[cfg(unix)]
 const CTERM_FORGE_HOST: &str = "git.corbet.ch";
+/// The name the forge itself puts into download URLs.
+#[cfg(unix)]
+const CTERM_FORGE_DOWNLOAD_HOST: &str = "forge.corbet.ch";
 
 /// Max time to establish the HTTP/2 transport to the daemon. A wedged daemon can
 /// accept the socket connection (the listen backlog is kernel-side) yet never
@@ -294,8 +297,8 @@ EOF
   fi
   valid_url() {{
     case "$1" in
-      https://{host}//*|*[[:space:]]*|*\\*) return 1;;
-      https://{host}/?*) return 0;;
+      https://{host}//*|https://{download_host}//*|*[[:space:]]*|*\\*) return 1;;
+      https://{host}/?*|https://{download_host}/?*) return 0;;
       *) return 1;;
     esac
   }}
@@ -345,7 +348,8 @@ fi
 "$CTERMD" >/dev/null 2>&1 || true
 "$CTERMD" --print-socket-path"#,
         repo = CTERM_REPOSITORY,
-        host = CTERM_FORGE_HOST
+        host = CTERM_FORGE_HOST,
+        download_host = CTERM_FORGE_DOWNLOAD_HOST
     )
 }
 
@@ -1820,9 +1824,10 @@ mod tests {
         .unwrap();
 
         let asset_url = format!(
-            "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"
+            "https://forge.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"
         );
-        let sum_url = "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/SHA256SUMS";
+        let sum_url =
+            "https://forge.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/SHA256SUMS";
         let releases_json = format!(
             r#"[
   {{
@@ -2053,7 +2058,7 @@ esac
         let platform = detect_test_ctermd_platform().expect("supported unix test platform");
         let asset_file = format!("ctermd-v0.10.0-{platform}.tar.gz");
         let good_asset = format!(
-            "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"
+            "https://forge.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"
         );
         let good_sum =
             "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/SHA256SUMS";

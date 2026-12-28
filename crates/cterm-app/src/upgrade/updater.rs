@@ -16,6 +16,9 @@ pub const CTERM_REPOSITORY: &str = "corbet-fsl/cterm";
 /// Forgejo host serving the project forge (release API and web pages).
 pub const CTERM_FORGE_HOST: &str = "git.corbet.ch";
 
+/// The name the forge itself puts into download URLs; `git.corbet.ch` points at it.
+pub const CTERM_FORGE_DOWNLOAD_HOST: &str = "forge.corbet.ch";
+
 /// Backwards-compatible alias for the repository constant.
 pub use CTERM_REPOSITORY as CTERM_GITHUB_REPOSITORY;
 
@@ -371,18 +374,18 @@ impl Updater {
         Ok(best)
     }
 
-    /// Validate that a release download URL uses HTTPS on the configured forge host.
+    /// Validate that a release download URL uses HTTPS on one of the two names of our forge.
     pub fn validate_download_url(url: &str) -> Result<(), UpdateError> {
-        let Some(rest) = url.strip_prefix("https://") else {
-            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
-        };
-        let Some(host) = rest.get(..CTERM_FORGE_HOST.len()) else {
-            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
-        };
-        if !host.eq_ignore_ascii_case(CTERM_FORGE_HOST) {
-            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
+        let invalid = || UpdateError::InvalidDownloadUrl(url.to_string());
+        let rest = url.strip_prefix("https://").ok_or_else(invalid)?;
+        let slash = rest.find('/').ok_or_else(invalid)?;
+        let (host, path) = rest.split_at(slash);
+        if ![CTERM_FORGE_HOST, CTERM_FORGE_DOWNLOAD_HOST]
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        {
+            return Err(invalid());
         }
-        let path = &rest[CTERM_FORGE_HOST.len()..];
         if !path.starts_with('/') || path.len() <= 1 || path.starts_with("//") {
             return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
         }
@@ -847,6 +850,14 @@ mod tests {
             "prerelease": false,
             "assets": assets
         })
+    }
+
+    #[test]
+    fn accepts_the_download_urls_the_forge_really_returns() {
+        // As answered by the forge's release API, asked through git.corbet.ch.
+        let url = "https://forge.corbet.ch/corbet-fsl/cterm/releases/download/v0.1.0/SHA256SUMS";
+        assert!(Updater::validate_download_url(url).is_ok());
+        assert!(Updater::validate_download_url("https://forge.corbet.ch.example/a").is_err());
     }
 
     #[test]
