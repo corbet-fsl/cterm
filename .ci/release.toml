@@ -1,0 +1,14 @@
+schema = 1
+
+[[program]]
+name = "cterm"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "release-build"]
+
+[program.artifacts]
+linux-x86_64 = [
+  "cterm-v{version}-linux-x86_64.tar.gz",
+  "ctermd-v{version}-linux-x86_64.tar.gz",
+]
