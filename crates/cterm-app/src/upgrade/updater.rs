@@ -304,10 +304,15 @@ impl Updater {
             let Some(tag_name) = release["tag_name"].as_str() else {
                 continue;
             };
-            let version_str = tag_name.strip_prefix('v').unwrap_or(tag_name);
+            let Some(version_str) = tag_name.strip_prefix('v') else {
+                continue;
+            };
             let Ok(version) = Version::parse(version_str) else {
                 continue;
             };
+            if !version.pre.is_empty() || !version.build.is_empty() {
+                continue;
+            }
 
             if version <= self.current_version {
                 continue;
@@ -325,7 +330,9 @@ impl Updater {
                 continue;
             };
 
-            let checksum_url = Self::find_checksum_asset(release);
+            let Some(checksum_url) = Self::find_checksum_asset(release) else {
+                continue;
+            };
             let release_notes = release["body"].as_str().unwrap_or("").to_string();
             let name = release["name"].as_str().unwrap_or(tag_name).to_string();
             let prerelease = release["prerelease"].as_bool().unwrap_or(false);
@@ -335,7 +342,7 @@ impl Updater {
                 semver: version,
                 download_url,
                 asset_name,
-                checksum_url,
+                checksum_url: Some(checksum_url),
                 size,
                 release_notes,
                 name,
@@ -1379,6 +1386,46 @@ mod tests {
                 Err(UpdateError::InvalidDownloadUrl(_))
             ));
         }
+    }
+
+    #[test]
+    fn skips_prerelease_build_unprefixed_and_unverifiable_releases() {
+        let rc = synthetic_release(
+            "0.3.0-rc.1",
+            &["cterm-v0.3.0-rc.1-linux-x86_64.tar.gz"],
+            true,
+        );
+        let build = synthetic_release(
+            "0.3.0+build.1",
+            &["cterm-v0.3.0+build.1-linux-x86_64.tar.gz"],
+            true,
+        );
+        let mut unprefixed =
+            synthetic_release("0.3.0", &["cterm-v0.3.0-linux-x86_64.tar.gz"], true);
+        unprefixed["tag_name"] = json!("0.3.0");
+        let missing_sums = synthetic_release("0.2.0", &["cterm-v0.2.0-linux-x86_64.tar.gz"], false);
+        let mut bad_sums = synthetic_release("0.1.5", &["cterm-v0.1.5-linux-x86_64.tar.gz"], true);
+        bad_sums["assets"][2]["browser_download_url"] =
+            json!(format!("http://{CTERM_FORGE_HOST}/v0.1.5/SHA256SUMS"));
+        let valid = synthetic_release("0.1.0", &["cterm-v0.1.0-linux-x86_64.tar.gz"], true);
+
+        let updater = Updater::new(CTERM_REPOSITORY, "0.0.20").unwrap();
+        let selected = updater
+            .parse_releases_for_target(
+                &[rc.clone(), build, unprefixed, missing_sums, bad_sums, valid],
+                "linux",
+                "x86_64",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.version, "0.1.0");
+        assert!(selected.checksum_url.is_some());
+
+        // A prerelease tag with prerelease=false must not trigger UnsupportedPlatform either.
+        assert!(updater
+            .parse_releases_for_target(&[rc], "freebsd", "x86_64")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
