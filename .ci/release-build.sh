@@ -29,6 +29,7 @@ export CARGO_TARGET_DIR="$work/target"
 # No compiler cache, wrapper, or incremental state may affect the release bytes.
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=''
 export CARGO_INCREMENTAL=0
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
 
 grep -q "^version = \"$CIDR_RELEASE_VERSION\"$" "$work/Cargo.toml" || {
   echo "Cargo.toml does not say version $CIDR_RELEASE_VERSION" >&2
