@@ -47,21 +47,45 @@ cargo fetch --locked --target "$target"
 sysroot=$(rustc --print sysroot)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
-# Map every local path prefix to a neutral one (least specific first so more specific flags win).
+# Map every local path prefix (raw and canonicalized) to a neutral one (least specific first so more specific flags win).
 remap=()
-[ -n "${HOME:-}" ] && remap+=(--remap-path-prefix="$HOME=/home")
-[ -n "$rustup_home" ] && remap+=(--remap-path-prefix="$rustup_home=/rustup")
-remap+=(--remap-path-prefix="$cargo_home=/cargo")
-remap+=(--remap-path-prefix="$sysroot=/rustc")
-remap+=(--remap-path-prefix="$root=/src")
-remap+=(--remap-path-prefix="$work=/src")
+cflags=()
+add_remap() {
+  local raw="${1%/}" dest="$2" canon=""
+  [ -z "$raw" ] || [ "$raw" = "/" ] && return 0
+  remap+=(--remap-path-prefix="$raw=$dest")
+  if canon=$(readlink -f -- "$raw" 2>/dev/null); then
+    canon="${canon%/}"
+    if [ -n "$canon" ] && [ "$canon" != "/" ] && [ "$canon" != "$raw" ]; then
+      remap+=(--remap-path-prefix="$canon=$dest")
+    fi
+  fi
+}
+add_cflag() {
+  local raw="${1%/}" dest="$2" canon=""
+  [ -z "$raw" ] || [ "$raw" = "/" ] && return 0
+  cflags+=("-ffile-prefix-map=$raw=$dest")
+  if canon=$(readlink -f -- "$raw" 2>/dev/null); then
+    canon="${canon%/}"
+    if [ -n "$canon" ] && [ "$canon" != "/" ] && [ "$canon" != "$raw" ]; then
+      cflags+=("-ffile-prefix-map=$canon=$dest")
+    fi
+  fi
+}
+[ -n "${HOME:-}" ] && add_remap "$HOME" /home
+[ -n "$rustup_home" ] && add_remap "$rustup_home" /rustup
+add_remap "$cargo_home" /cargo
+add_remap "$sysroot" /rustc
+add_remap "$root" /src
+add_remap "$work" /src
 for src in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
-  [ -d "$src" ] && remap+=(--remap-path-prefix="${src%/}=/cargo")
+  [ -d "$src" ] && add_remap "$src" /cargo
 done
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C strip=symbols ${remap[*]}"
-cflags=()
-[ -n "${HOME:-}" ] && cflags+=("-ffile-prefix-map=$HOME=/home")
-cflags+=("-ffile-prefix-map=$cargo_home=/cargo" "-ffile-prefix-map=$root=/src" "-ffile-prefix-map=$work=/src")
+[ -n "${HOME:-}" ] && add_cflag "$HOME" /home
+add_cflag "$cargo_home" /cargo
+add_cflag "$root" /src
+add_cflag "$work" /src
 export CFLAGS_x86_64_unknown_linux_gnu="${cflags[*]}"
 
 rustc -vV >&2
@@ -85,13 +109,28 @@ env -i "$built/cterm-plugin-host" --help >/dev/null || {
   exit 1
 }
 
+check_prefixes=()
+add_check_prefix() {
+  local raw="${1%/}" canon=""
+  [ -z "$raw" ] || [ "$raw" = "/" ] && return 0
+  check_prefixes+=("$raw")
+  if canon=$(readlink -f -- "$raw" 2>/dev/null); then
+    canon="${canon%/}"
+    if [ -n "$canon" ] && [ "$canon" != "/" ] && [ "$canon" != "$raw" ]; then
+      check_prefixes+=("$canon")
+    fi
+  fi
+}
+for prefix in "$work" "$root" "$cargo_home" "$sysroot" "$rustup_home" "${HOME:-}"; do
+  add_check_prefix "$prefix"
+done
+
 for bin in cterm ctermd cterm-plugin-host; do
   readelf -d "$built/$bin" | grep -q 'NEEDED.*libc\.so\.6' || {
     echo "$bin is not a glibc build" >&2
     exit 1
   }
-  for prefix in "$work" "$root" "$cargo_home" "$sysroot" "$rustup_home" "${HOME:-}"; do
-    [ -z "$prefix" ] && continue
+  for prefix in "${check_prefixes[@]}"; do
     if grep -a -q -F "$prefix" "$built/$bin"; then
       echo "a build path ($prefix) is left in $bin" >&2
       exit 1
