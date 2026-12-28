@@ -9,6 +9,8 @@ is omitted for readability.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
 ### Fixed
 
 - Custom theme files in `themes/*.toml` are now loaded by `resolve_theme`
@@ -846,7 +848,8 @@ Initial pre-release.
 ### Changed
 - Replace `portable-pty` with a unified native PTY implementation.
 
-[Unreleased]: https://github.com/corbet-labs/cterm/compare/v0.0.20...HEAD
+[Unreleased]: https://git.corbet.ch/corbet-fsl/cterm/compare/v0.1.0...HEAD
+[0.1.0]: https://git.corbet.ch/corbet-fsl/cterm/compare/v0.0.20...v0.1.0
 [0.0.20]: https://github.com/corbet-labs/cterm/compare/v0.0.19...v0.0.20
 [0.0.19]: https://github.com/corbet-labs/cterm/compare/v0.0.18...v0.0.19
 [0.0.18]: https://github.com/corbet-labs/cterm/compare/v0.0.17...v0.0.18

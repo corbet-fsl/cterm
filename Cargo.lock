@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "cterm"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "cterm-cocoa",
  "cterm-gtk",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-app"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-client"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "cterm-core",
  "cterm-proto",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-cocoa"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-core"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-gtk"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "cairo-rs",
  "clap",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-headless"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-plugin-api"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-plugin-host"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-proto"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "cterm-core",
  "hmac",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-ui"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
  "cterm-core",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "cterm-win32"
-version = "0.0.20"
+version = "0.1.0"
 dependencies = [
  "clap",
  "cterm-app",
