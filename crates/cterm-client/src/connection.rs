@@ -266,7 +266,7 @@ if best:
             tok = ""
             while (i <= len) {{
               ch = substr(line, i, 1)
-              if (ch ~ /[ \t\r\n,}}\]]/) break
+              if (index(" \t\r\n,}}]", ch)) break
               tok = tok ch
               i++
             }}
@@ -1745,6 +1745,8 @@ mod tests {
     fn run_remote_setup_with_mock_curl(
         tamper_checksum: bool,
         extra_parser: Option<&str>,
+        minified: bool,
+        awk_cmd: Option<(&str, &[&str])>,
     ) -> (std::process::Output, PathBuf) {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -1817,6 +1819,7 @@ mod tests {
         let releases_json = format!(
             r#"[
   {{
+    "id": 1,
     "tag_name": "v9.9.9",
     "draft": true,
     "prerelease": false,
@@ -1826,6 +1829,7 @@ mod tests {
     ]
   }},
   {{
+    "id": 2,
     "tag_name": "v2.0.0",
     "draft": false,
     "prerelease": true,
@@ -1835,6 +1839,7 @@ mod tests {
     ]
   }},
   {{
+    "id": 3,
     "tag_name": "v0.10.1",
     "draft": false,
     "prerelease": false,
@@ -1846,6 +1851,7 @@ mod tests {
     ]
   }},
   {{
+    "id": 4,
     "tag_name": "v0.2.0",
     "draft": false,
     "prerelease": false,
@@ -1855,6 +1861,7 @@ mod tests {
     ]
   }},
   {{
+    "id": 5,
     "tag_name": "v0.10.0",
     "draft": false,
     "prerelease": false,
@@ -1867,6 +1874,11 @@ mod tests {
   }}
 ]"#
         );
+        let releases_json = if minified {
+            releases_json.replace(['\n', '\r'], "")
+        } else {
+            releases_json
+        };
         let release_file = fixtures.join("releases.json");
         std::fs::write(&release_file, releases_json).unwrap();
 
@@ -1879,7 +1891,6 @@ mod tests {
             "rm",
             "tar",
             "chmod",
-            "awk",
             "tr",
             "sha256sum",
             "shasum",
@@ -1887,6 +1898,9 @@ mod tests {
             "cat",
             "sh",
         ];
+        if awk_cmd.is_none() {
+            tools.push("awk");
+        }
         if let Some(parser) = extra_parser {
             tools.push(parser);
         }
@@ -1898,6 +1912,16 @@ mod tests {
                     break;
                 }
             }
+        }
+        if let Some((prog, args)) = awk_cmd {
+            let awk_wrapper = bin.join("awk");
+            let args_str = args.join(" ");
+            std::fs::write(
+                &awk_wrapper,
+                format!("#!/bin/sh\nexec {prog} {args_str} \"$@\"\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&awk_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         let mock_curl = bin.join("curl");
@@ -1944,25 +1968,54 @@ esac
     #[cfg(unix)]
     #[test]
     fn remote_setup_selects_newest_matching_release_and_verifies_sha256sums() {
-        // Always test the POSIX awk fallback (no jq/python3).
-        let (output, status) = run_remote_setup_with_mock_curl(false, None);
-        assert!(
-            output.status.success(),
-            "awk fallback failed: stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(status, PathBuf::from("installed"));
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "/tmp/mock-ctermd.sock"
-        );
+        // Always test the POSIX awk fallback (no jq/python3), both pretty and single-line minified JSON.
+        for minified in [false, true] {
+            let (output, status) = run_remote_setup_with_mock_curl(false, None, minified, None);
+            assert!(
+                output.status.success(),
+                "awk fallback (minified={minified}) failed: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(status, PathBuf::from("installed"));
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "/tmp/mock-ctermd.sock"
+            );
+        }
+
+        // Also test alternative awk implementations against single-line minified JSON when available.
+        let host_path = std::env::var_os("PATH").unwrap_or_default();
+        for (label, bin_name, extra_args) in [
+            ("busybox awk", "busybox", &["awk"][..]),
+            ("mawk", "mawk", &[][..]),
+            ("gawk --posix", "gawk", &["--posix"][..]),
+        ] {
+            if let Some(full_path) = std::env::split_paths(&host_path)
+                .map(|d| d.join(bin_name))
+                .find(|p| p.is_file())
+            {
+                let prog = full_path.to_str().unwrap();
+                let (output, status) =
+                    run_remote_setup_with_mock_curl(false, None, true, Some((prog, extra_args)));
+                assert!(
+                    output.status.success(),
+                    "{label} fallback (minified) failed: stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(status, PathBuf::from("installed"));
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    "/tmp/mock-ctermd.sock"
+                );
+            }
+        }
 
         // Also test jq / python3 branches when available on the host.
-        let host_path = std::env::var_os("PATH").unwrap_or_default();
         for parser in ["jq", "python3"] {
             let available = std::env::split_paths(&host_path).any(|d| d.join(parser).is_file());
             if available {
-                let (output, status) = run_remote_setup_with_mock_curl(false, Some(parser));
+                let (output, status) =
+                    run_remote_setup_with_mock_curl(false, Some(parser), false, None);
                 assert!(
                     output.status.success(),
                     "{parser} branch failed: stderr={}",
@@ -1976,7 +2029,7 @@ esac
     #[cfg(unix)]
     #[test]
     fn remote_setup_rejects_checksum_mismatch_without_installing() {
-        let (output, status) = run_remote_setup_with_mock_curl(true, None);
+        let (output, status) = run_remote_setup_with_mock_curl(true, None, false, None);
         assert!(
             !output.status.success(),
             "script should fail on bad checksum"
