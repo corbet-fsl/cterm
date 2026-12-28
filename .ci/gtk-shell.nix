@@ -5,7 +5,7 @@
   sha256 = "sha256-IItrdb7Puk05RqOBWZYFC5X6Wl1sJmCfh5MWVHw5iMM=";
 }) {} }:
 pkgs.mkShell {
-  nativeBuildInputs = [ pkgs.pkg-config pkgs.protobuf ];
+  nativeBuildInputs = [ pkgs.patchelf pkgs.pkg-config pkgs.protobuf ];
   buildInputs = [ pkgs.gtk4 pkgs.libadwaita pkgs.pango pkgs.cairo pkgs.glib pkgs.gdk-pixbuf pkgs.graphene ];
   # the test binaries of cterm-gtk load these at run time (cargo test runs them straight from target/)
   shellHook = ''

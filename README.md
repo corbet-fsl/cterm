@@ -67,6 +67,13 @@ include or test an X11 fallback.
 
 There are no releases yet. Build from source, as described below.
 
+On Linux x86_64, release archives bundle `ctermd` and `cterm-plugin-host` as
+statically linked musl binaries (no runtime shared-library dependencies).
+`cterm` is dynamically linked against `/lib64/ld-linux-x86-64.so.2` and
+requires at least **glibc 2.39**, **GTK 4.0** (`libgtk-4.so.1`),
+**libadwaita 1.0** (`libadwaita-1.so.0`), and a Wayland compositor (along with
+matching Pango 1.46+, Cairo, GLib/GIO 2.66+, and `libgcc_s`).
+
 ### Building from Source
 
 #### Prerequisites
