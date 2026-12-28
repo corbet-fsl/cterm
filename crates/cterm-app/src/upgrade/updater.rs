@@ -68,15 +68,7 @@ fn is_nix_store_path(path: &Path) -> bool {
 fn dir_is_writable_by_user(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        if !dir.is_dir() {
-            return false;
-        }
-        let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
-            return false;
-        };
-        unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+        dir.is_dir() && rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok()
     }
     #[cfg(not(unix))]
     {

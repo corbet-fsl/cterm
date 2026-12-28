@@ -115,6 +115,7 @@ tar = "0.4"
 flate2 = "1"
 shared_memory = "0.12.4"
 nix = { version = "0.32.0", default-features = false, features = ["fs", "mman"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 memmap2 = "0.9.11"
 
 # gRPC
