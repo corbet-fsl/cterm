@@ -7,6 +7,11 @@
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
 : "${CIDR_RELEASE_VERSION:?run by cidr release build}"
+case "$CIDR_RELEASE_DIR" in
+  /*) ;;
+  *) CIDR_RELEASE_DIR="$PWD/$CIDR_RELEASE_DIR" ;;
+esac
+export CIDR_RELEASE_DIR
 target=x86_64-unknown-linux-gnu
 
 if [ -z "${CTERM_RELEASE_WORK:-}" ]; then
