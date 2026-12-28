@@ -292,14 +292,21 @@ EOF
     echo "Could not find a ctermd release for $PLATFORM" >&2
     exit 1
   fi
-  case "$ASSET_URL" in
-    https://*) ;;
-    *) echo "Could not resolve HTTPS browser_download_url for $ASSET_FILE" >&2; exit 1;;
-  esac
-  case "$SUM_URL" in
-    https://*) ;;
-    *) echo "Could not resolve HTTPS browser_download_url for SHA256SUMS" >&2; exit 1;;
-  esac
+  valid_url() {{
+    case "$1" in
+      https://{host}//*|*[[:space:]]*|*\\*) return 1;;
+      https://{host}/?*) return 0;;
+      *) return 1;;
+    esac
+  }}
+  if ! valid_url "$ASSET_URL"; then
+    echo "Could not resolve HTTPS {host} browser_download_url for $ASSET_FILE" >&2
+    exit 1
+  fi
+  if ! valid_url "$SUM_URL"; then
+    echo "Could not resolve HTTPS {host} browser_download_url for SHA256SUMS" >&2
+    exit 1
+  fi
   DOWNLOAD_DIR=$(mktemp -d)
   trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
   echo "Installing ctermd from $ASSET_URL" >&2
@@ -2036,6 +2043,101 @@ esac
         );
         assert_eq!(status, PathBuf::from("absent"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("mismatch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_setup_rejects_insecure_and_off_host_urls() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let platform = detect_test_ctermd_platform().expect("supported unix test platform");
+        let asset_file = format!("ctermd-v0.10.0-{platform}.tar.gz");
+        let good_asset = format!(
+            "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"
+        );
+        let good_sum =
+            "https://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/SHA256SUMS";
+
+        for (asset_url, sum_url) in [
+            (
+                format!("http://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"),
+                good_sum.to_string(),
+            ),
+            (
+                format!("https://example.invalid/corbet-fsl/cterm/releases/download/v0.10.0/{asset_file}"),
+                good_sum.to_string(),
+            ),
+            (
+                good_asset.clone(),
+                "http://git.corbet.ch/corbet-fsl/cterm/releases/download/v0.10.0/SHA256SUMS".to_string(),
+            ),
+            (
+                good_asset,
+                "https://example.invalid/corbet-fsl/cterm/releases/download/v0.10.0/SHA256SUMS".to_string(),
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let bin = root.path().join("bin");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+
+            let release_file = root.path().join("releases.json");
+            let releases_json = format!(
+                r#"[{{"id":1,"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":[{{"name":"{asset_file}","browser_download_url":"{asset_url}"}},{{"name":"SHA256SUMS","browser_download_url":"{sum_url}"}}]}}]"#
+            );
+            std::fs::write(&release_file, releases_json).unwrap();
+
+            let host_path = std::env::var_os("PATH").unwrap_or_default();
+            for tool in ["uname", "mktemp", "rm", "awk", "cat", "sh"] {
+                for dir in std::env::split_paths(&host_path) {
+                    let candidate = dir.join(tool);
+                    if candidate.is_file() {
+                        let _ = symlink(&candidate, bin.join(tool));
+                        break;
+                    }
+                }
+            }
+
+            let mock_curl = bin.join("curl");
+            std::fs::write(
+                &mock_curl,
+                format!(
+                    r#"#!/bin/sh
+URL=""
+for arg in "$@"; do URL="$arg"; done
+case "$URL" in
+  "https://git.corbet.ch/api/v1/repos/corbet-fsl/cterm/releases?draft=false&pre-release=false&limit=50") cat "{release}" ;;
+  *) echo "should not fetch invalid url: $URL" >&2; exit 22 ;;
+esac
+"#,
+                    release = release_file.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&mock_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(remote_setup_script())
+                .env("HOME", &home)
+                .env("PATH", &bin)
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "expected rejection for asset={asset_url} sum={sum_url}"
+            );
+            assert!(
+                !home.join(".local/bin/ctermd").exists(),
+                "ctermd must not be installed for asset={asset_url} sum={sum_url}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Could not resolve HTTPS git.corbet.ch"),
+                "unexpected stderr for asset={asset_url} sum={sum_url}: {stderr}"
+            );
+        }
     }
 
     #[cfg(unix)]

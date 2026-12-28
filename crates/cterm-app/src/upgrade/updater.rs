@@ -40,6 +40,9 @@ pub enum UpdateError {
     #[error("No suitable release asset found for this platform")]
     NoAssetFound,
 
+    #[error("Invalid release download URL: {0}")]
+    InvalidDownloadUrl(String),
+
     #[error("Self-update is disabled because cterm is managed by a package manager")]
     SelfUpdateDisabled,
 
@@ -361,6 +364,27 @@ impl Updater {
         Ok(best)
     }
 
+    /// Validate that a release download URL uses HTTPS on the configured forge host.
+    pub fn validate_download_url(url: &str) -> Result<(), UpdateError> {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
+        };
+        let Some(host) = rest.get(..CTERM_FORGE_HOST.len()) else {
+            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
+        };
+        if !host.eq_ignore_ascii_case(CTERM_FORGE_HOST) {
+            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
+        }
+        let path = &rest[CTERM_FORGE_HOST.len()..];
+        if !path.starts_with('/') || path.len() <= 1 || path.starts_with("//") {
+            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
+        }
+        if url.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+            return Err(UpdateError::InvalidDownloadUrl(url.to_string()));
+        }
+        Ok(())
+    }
+
     /// Find the appropriate release asset for the current platform
     fn find_asset(release: &Value, expected_name: &str) -> Result<(String, u64), UpdateError> {
         let assets = release["assets"]
@@ -375,6 +399,7 @@ impl Updater {
                     .as_str()
                     .ok_or(UpdateError::NoAssetFound)?
                     .to_string();
+                Self::validate_download_url(&url)?;
 
                 let size = asset["size"].as_u64().unwrap_or(0);
 
@@ -393,6 +418,7 @@ impl Updater {
             if asset["name"].as_str() == Some("SHA256SUMS") {
                 return asset["browser_download_url"]
                     .as_str()
+                    .filter(|url| Self::validate_download_url(url).is_ok())
                     .map(|s| s.to_string());
             }
         }
@@ -440,6 +466,7 @@ impl Updater {
         if info.asset_name != expected_asset {
             return Err(UpdateError::NoAssetFound);
         }
+        Self::validate_download_url(&info.download_url)?;
 
         // `send_reader` yields a `Read` over the raw (undecoded) body and exposes
         // the response head immediately, so we can read `content-length` before
@@ -742,6 +769,7 @@ impl Updater {
             .checksum_url
             .as_deref()
             .ok_or_else(|| UpdateError::Json("Release is missing SHA256SUMS".to_string()))?;
+        Self::validate_download_url(checksum_url)?;
 
         let response = self.get(checksum_url)?.send()?;
 
@@ -787,19 +815,19 @@ mod tests {
             let daemon_asset = client_asset.replacen("cterm-", "ctermd-", 1);
             assets.push(json!({
                 "name": daemon_asset,
-                "browser_download_url": format!("https://example.invalid/v{version}/{daemon_asset}"),
+                "browser_download_url": format!("https://{CTERM_FORGE_HOST}/v{version}/{daemon_asset}"),
                 "size": 11
             }));
             assets.push(json!({
                 "name": client_asset,
-                "browser_download_url": format!("https://example.invalid/v{version}/{client_asset}"),
+                "browser_download_url": format!("https://{CTERM_FORGE_HOST}/v{version}/{client_asset}"),
                 "size": 42
             }));
         }
         if include_sums {
             assets.push(json!({
                 "name": "SHA256SUMS",
-                "browser_download_url": format!("https://example.invalid/v{version}/SHA256SUMS"),
+                "browser_download_url": format!("https://{CTERM_FORGE_HOST}/v{version}/SHA256SUMS"),
                 "size": 128
             }));
         }
@@ -832,11 +860,11 @@ mod tests {
             assert!(!info.asset_name.contains("universal"));
             assert_eq!(
                 info.download_url,
-                format!("https://example.invalid/v{RELEASE_VERSION}/{expected_asset}")
+                format!("https://{CTERM_FORGE_HOST}/v{RELEASE_VERSION}/{expected_asset}")
             );
             assert_eq!(
                 info.checksum_url.as_deref(),
-                Some("https://example.invalid/v0.0.20/SHA256SUMS")
+                Some(format!("https://{CTERM_FORGE_HOST}/v0.0.20/SHA256SUMS").as_str())
             );
             assert_eq!(info.size, 42);
         }
@@ -920,12 +948,12 @@ mod tests {
                 "assets": [
                     {
                         "name": daemon_asset,
-                        "browser_download_url": "https://example.invalid/daemon",
+                        "browser_download_url": format!("https://{CTERM_FORGE_HOST}/daemon"),
                         "size": 11
                     },
                     {
                         "name": "SHA256SUMS",
-                        "browser_download_url": "https://example.invalid/SHA256SUMS",
+                        "browser_download_url": format!("https://{CTERM_FORGE_HOST}/SHA256SUMS"),
                         "size": 64
                     }
                 ]
@@ -976,17 +1004,17 @@ mod tests {
             "assets": [
                 {
                     "name": "cterm-v0.0.21-linux-x86_64.tar.gz",
-                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-v0.0.21-linux-x86_64.tar.gz",
+                    "browser_download_url": format!("https://{CTERM_FORGE_HOST}/corbet-fsl/cterm/releases/download/v0.0.21/cterm-v0.0.21-linux-x86_64.tar.gz"),
                     "size": 100
                 },
                 {
                     "name": "cterm-v0.0.21-linux-x86_64.tar.gz.sha256",
-                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/cterm-v0.0.21-linux-x86_64.tar.gz.sha256",
+                    "browser_download_url": format!("https://{CTERM_FORGE_HOST}/corbet-fsl/cterm/releases/download/v0.0.21/cterm-v0.0.21-linux-x86_64.tar.gz.sha256"),
                     "size": 65
                 },
                 {
                     "name": "SHA256SUMS",
-                    "browser_download_url": "https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/SHA256SUMS",
+                    "browser_download_url": format!("https://{CTERM_FORGE_HOST}/corbet-fsl/cterm/releases/download/v0.0.21/SHA256SUMS"),
                     "size": 180
                 }
             ]
@@ -1000,7 +1028,12 @@ mod tests {
         assert_eq!(info.asset_name, "cterm-v0.0.21-linux-x86_64.tar.gz");
         assert_eq!(
             info.checksum_url.as_deref(),
-            Some("https://forge.example/corbet-fsl/cterm/releases/download/v0.0.21/SHA256SUMS")
+            Some(
+                format!(
+                    "https://{CTERM_FORGE_HOST}/corbet-fsl/cterm/releases/download/v0.0.21/SHA256SUMS"
+                )
+                .as_str()
+            )
         );
         assert_eq!(info.size, 100);
         assert_eq!(
@@ -1247,6 +1280,105 @@ mod tests {
 
         let error = Updater::prepare_linux_update_for_asset(&archive, LINUX_ARCHIVE).unwrap_err();
         assert!(error.to_string().contains("cterm-plugin-host missing"));
+    }
+
+    #[test]
+    fn rejects_insecure_and_off_host_download_urls() {
+        let valid_archive = format!(
+            "https://{CTERM_FORGE_HOST}/corbet-fsl/cterm/releases/download/v0.1.0/cterm-v0.1.0-linux-x86_64.tar.gz"
+        );
+        assert!(Updater::validate_download_url(&valid_archive).is_ok());
+        assert!(Updater::validate_download_url(&format!(
+            "https://{}/a",
+            CTERM_FORGE_HOST.to_ascii_uppercase()
+        ))
+        .is_ok());
+
+        for bad in [
+            format!("http://{CTERM_FORGE_HOST}/a"),
+            "https://example.invalid/a".to_string(),
+            format!("https://{CTERM_FORGE_HOST}.example.invalid/a"),
+            format!("https://{CTERM_FORGE_HOST}@example.invalid/a"),
+            format!("https://user@{CTERM_FORGE_HOST}/a"),
+            format!("https://{CTERM_FORGE_HOST}:8443/a"),
+            format!("https://{CTERM_FORGE_HOST}\\@example.invalid/a"),
+            format!("https://{CTERM_FORGE_HOST}"),
+            format!("https://{CTERM_FORGE_HOST}/"),
+            format!("https://{CTERM_FORGE_HOST}//example.invalid/a"),
+            format!("https://{CTERM_FORGE_HOST}/a b"),
+            format!("https://{CTERM_FORGE_HOST}/a\nb"),
+        ] {
+            assert!(
+                matches!(
+                    Updater::validate_download_url(&bad),
+                    Err(UpdateError::InvalidDownloadUrl(_))
+                ),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let mut http_release =
+            synthetic_release("0.3.0", &["cterm-v0.3.0-linux-x86_64.tar.gz"], true);
+        http_release["assets"][1]["browser_download_url"] = json!(format!(
+            "http://{CTERM_FORGE_HOST}/v0.3.0/cterm-v0.3.0-linux-x86_64.tar.gz"
+        ));
+        let mut off_host_release =
+            synthetic_release("0.2.0", &["cterm-v0.2.0-linux-x86_64.tar.gz"], true);
+        off_host_release["assets"][1]["browser_download_url"] =
+            json!("https://example.invalid/v0.2.0/cterm-v0.2.0-linux-x86_64.tar.gz");
+        let valid_release = synthetic_release("0.1.0", &["cterm-v0.1.0-linux-x86_64.tar.gz"], true);
+
+        let updater = Updater::new(CTERM_REPOSITORY, "0.0.20").unwrap();
+        let selected = updater
+            .parse_releases_for_target(
+                &[http_release, off_host_release, valid_release],
+                "linux",
+                "x86_64",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.version, "0.1.0");
+
+        let http_sum = json!({
+            "assets": [{
+                "name": "SHA256SUMS",
+                "browser_download_url": format!("http://{CTERM_FORGE_HOST}/v0.1.0/SHA256SUMS")
+            }]
+        });
+        assert!(Updater::find_checksum_asset(&http_sum).is_none());
+        let off_host_sum = json!({
+            "assets": [{
+                "name": "SHA256SUMS",
+                "browser_download_url": "https://example.invalid/v0.1.0/SHA256SUMS"
+            }]
+        });
+        assert!(Updater::find_checksum_asset(&off_host_sum).is_none());
+
+        let asset_name = Updater::client_asset_name("0.1.0").unwrap();
+        for bad_url in [
+            format!("http://{CTERM_FORGE_HOST}/v0.1.0/{asset_name}"),
+            format!("https://example.invalid/v0.1.0/{asset_name}"),
+        ] {
+            let bad_info = UpdateInfo {
+                version: "0.1.0".to_string(),
+                semver: Version::parse("0.1.0").unwrap(),
+                download_url: bad_url.clone(),
+                asset_name: asset_name.clone(),
+                checksum_url: Some(bad_url),
+                size: 0,
+                release_notes: String::new(),
+                name: "bad".to_string(),
+                prerelease: false,
+            };
+            assert!(matches!(
+                updater.download(&bad_info, |_, _| {}),
+                Err(UpdateError::InvalidDownloadUrl(_))
+            ));
+            assert!(matches!(
+                updater.verify(Path::new("/nonexistent"), &bad_info),
+                Err(UpdateError::InvalidDownloadUrl(_))
+            ));
+        }
     }
 
     #[test]
