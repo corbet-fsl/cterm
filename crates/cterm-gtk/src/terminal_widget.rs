@@ -178,7 +178,19 @@ impl TerminalWidget {
     /// Called when a tab is explicitly closed by the user.
     pub fn destroy_session(&self) {
         if let Some(ref tx) = self.daemon_cmd_tx {
-            let _ = tx.send(DaemonCommand::Destroy);
+            let _ = tx.send(DaemonCommand::Destroy(None));
+        }
+    }
+
+    /// Queue daemon session destruction and return a receiver that fires once
+    /// the `DestroySession` RPC has returned (or the I/O task has exited).
+    pub fn begin_destroy_session(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        let tx = self.daemon_cmd_tx.as_ref()?;
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if tx.send(DaemonCommand::Destroy(Some(ack_tx))).is_ok() {
+            Some(ack_rx)
+        } else {
+            None
         }
     }
 
@@ -2732,11 +2744,14 @@ impl TerminalWidget {
                                     log::error!("Failed to resize daemon session: {}", e);
                                 }
                             }
-                            DaemonCommand::Destroy => {
+                            DaemonCommand::Destroy(ack) => {
                                 log::info!("Destroying daemon session");
                                 detached_by_cmd.store(true, Ordering::Release);
                                 if let Err(e) = cmd_session.destroy().await {
                                     log::error!("Failed to destroy daemon session: {}", e);
+                                }
+                                if let Some(ack_tx) = ack {
+                                    let _ = ack_tx.send(());
                                 }
                                 exit_notify_cmd.notify_one();
                                 break;
@@ -3708,8 +3723,9 @@ enum DaemonCommand {
         pixel_width: u32,
         pixel_height: u32,
     },
-    /// Kill the remote PTY and shut down the I/O loop.
-    Destroy,
+    /// Kill the remote PTY and shut down the I/O loop. Optionally acknowledges
+    /// once `DestroySession` has returned from the daemon.
+    Destroy(Option<std::sync::mpsc::Sender<()>>),
     /// Tell the daemon to detach (keeping the PTY alive) and shut down the
     /// I/O loop. Optionally acknowledges once the stream has been dropped.
     Detach(Option<std::sync::mpsc::Sender<()>>),
@@ -3719,6 +3735,24 @@ enum DaemonCommand {
     ClearAlert,
     SetPalette(ColorPalette),
     SetFrontendState(cterm_core::FrontendState),
+}
+
+/// Wait for all acknowledgment receivers against a single shared deadline.
+pub(crate) fn wait_for_acks(
+    receivers: Vec<std::sync::mpsc::Receiver<()>>,
+    timeout: std::time::Duration,
+) {
+    if receivers.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    for rx in receivers {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = rx.recv_timeout(remaining);
+    }
 }
 
 fn update_window_visibility(
@@ -5318,5 +5352,26 @@ mod kitty_color_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wait_for_acks_completes_promptly_and_bounds_stalled_senders() {
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = tx1.send(());
+            let _ = tx2.send(());
+        });
+        let start = Instant::now();
+        wait_for_acks(vec![rx1, rx2], Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Two stalled senders must share one deadline rather than multiplying it.
+        let (_stalled1, srx1) = std::sync::mpsc::channel();
+        let (_stalled2, srx2) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        wait_for_acks(vec![srx1, srx2], Duration::from_millis(80));
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

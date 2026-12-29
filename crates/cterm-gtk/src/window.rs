@@ -5407,26 +5407,39 @@ fn close_tab_by_id(
 
     let Some(index) = index else { return };
 
-    // Destroy every daemon session owned by the tab.
-    {
+    // Destroy every daemon session owned by the tab and wait (bounded) so
+    // closing the last tab does not exit before `DestroySession` reaches ctermd.
+    let acks = {
         let tabs = tabs.borrow();
+        let mut acks = Vec::new();
         for (_, pane) in tabs[index].panes.iter() {
-            pane.terminal.destroy_session();
+            if let Some(rx) = pane.terminal.begin_destroy_session() {
+                acks.push(rx);
+            }
+            if let Some(ref sid) = pane.session_id {
+                forget_owned_session(sid);
+            }
         }
-    }
+        acks
+    };
+    crate::terminal_widget::wait_for_acks(acks, std::time::Duration::from_secs(2));
 
     remove_tab_from_ui(notebook, tabs, tab_bar, window, id);
 }
 
 fn destroy_all_pane_sessions(tabs: &Rc<RefCell<Vec<TabEntry>>>) {
+    let mut acks = Vec::new();
     for tab in tabs.borrow().iter() {
         for (_, pane) in tab.panes.iter() {
-            pane.terminal.destroy_session();
+            if let Some(rx) = pane.terminal.begin_destroy_session() {
+                acks.push(rx);
+            }
             if let Some(ref sid) = pane.session_id {
                 forget_owned_session(sid);
             }
         }
     }
+    crate::terminal_widget::wait_for_acks(acks, std::time::Duration::from_secs(2));
 }
 
 fn detach_all_pane_sessions(tabs: &Rc<RefCell<Vec<TabEntry>>>) {

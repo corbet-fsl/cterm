@@ -551,6 +551,7 @@ define_class!(
             if confirmed {
                 let windows = self.ivars().windows.borrow().clone();
                 let mut ended_ids = Vec::new();
+                let mut terminals = Vec::new();
                 for window in &windows {
                     if !get_args().managed {
                         cterm_app::session_layout::remove_window_layout(window.window_layout_id());
@@ -559,9 +560,13 @@ define_class!(
                         if let Some(sid) = terminal.session_id() {
                             ended_ids.push(sid);
                         }
-                        terminal.destroy_session();
+                        terminals.push(terminal);
                     }
                 }
+                crate::window::destroy_terminals_and_wait(
+                    &terminals,
+                    std::time::Duration::from_secs(2),
+                );
                 if !get_args().managed && !ended_ids.is_empty() {
                     cterm_app::session_layout::prune_sessions_from_layout(&ended_ids);
                 }

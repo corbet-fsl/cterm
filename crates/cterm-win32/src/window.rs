@@ -345,7 +345,8 @@ pub enum DaemonCmd {
     /// Detach this frontend while leaving the daemon-owned session alive.
     Close,
     /// Destroy the daemon-owned session as part of an explicit UI close.
-    Destroy,
+    /// Optionally acknowledges once `DestroySession` has returned.
+    Destroy(Option<std::sync::mpsc::Sender<()>>),
 }
 
 type RemoteDaemonEndpoint = (cterm_client::RemoteManager, String, String, bool);
@@ -537,11 +538,21 @@ impl PaneEntry {
 
     fn destroy(&mut self) {
         if let Some(sender) = self.daemon_cmd_tx.take() {
-            let _ = sender.send(DaemonCmd::Destroy);
+            let _ = sender.send(DaemonCmd::Destroy(None));
         }
         if let Ok(mut terminal) = self.terminal.lock() {
             drop(terminal.take_pty());
         }
+    }
+
+    fn begin_destroy(&mut self) -> Option<std::sync::mpsc::Receiver<()>> {
+        let sender = self.daemon_cmd_tx.take()?;
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let sent = sender.send(DaemonCmd::Destroy(Some(ack_tx))).is_ok();
+        if let Ok(mut terminal) = self.terminal.lock() {
+            drop(terminal.take_pty());
+        }
+        sent.then_some(ack_rx)
     }
 }
 
@@ -2714,9 +2725,13 @@ impl WindowState {
                 self.send_pane_focus_event_in_tab(index, pane_id, false);
             }
             let mut removed = self.tabs.remove(index);
+            let mut acks = Vec::new();
             for pane in removed.panes.values_mut() {
-                pane.destroy();
+                if let Some(rx) = pane.begin_destroy() {
+                    acks.push(rx);
+                }
             }
+            wait_for_destroy_acks(acks, Duration::from_secs(2));
             drop(removed);
             self.tab_bar.remove_tab(tab_id);
             for index in 0..self.tabs.len() {
@@ -6102,9 +6117,12 @@ async fn run_daemon_io_loop(
                     exit_notify_command.notify_one();
                     break;
                 }
-                DaemonCmd::Destroy => {
+                DaemonCmd::Destroy(ack) => {
                     if let Err(error) = cmd_session.destroy().await {
                         log::warn!("Failed to destroy daemon session: {error}");
+                    }
+                    if let Some(ack_tx) = ack {
+                        let _ = ack_tx.send(());
                     }
                     exit_notify_command.notify_one();
                     break;
@@ -6337,6 +6355,21 @@ async fn run_daemon_io_loop(
     event_task.abort();
     let _ = event_task.await;
     post_tab_exit(hwnd, source_id);
+}
+
+/// Wait for all destroy acknowledgment receivers against a single shared deadline.
+fn wait_for_destroy_acks(receivers: Vec<std::sync::mpsc::Receiver<()>>, timeout: Duration) {
+    if receivers.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    for rx in receivers {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = rx.recv_timeout(remaining);
+    }
 }
 
 /// Post a WM_APP message to the window
@@ -7054,11 +7087,15 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             // teardown begins.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if state.destroy_sessions_on_destroy {
+                let mut acks = Vec::new();
                 for tab in &mut state.tabs {
                     for pane in tab.panes.values_mut() {
-                        pane.destroy();
+                        if let Some(rx) = pane.begin_destroy() {
+                            acks.push(rx);
+                        }
                     }
                 }
+                wait_for_destroy_acks(acks, Duration::from_secs(2));
             } else {
                 for tab in &mut state.tabs {
                     for pane in tab.panes.values_mut() {

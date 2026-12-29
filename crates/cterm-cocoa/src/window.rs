@@ -57,6 +57,33 @@ enum AppAction {
     OpenPreferences,
 }
 
+/// Issue `DestroySession` for all given views in parallel and wait up to a
+/// shared deadline so exiting the app does not drop in-flight RPCs.
+pub(crate) fn destroy_terminals_and_wait(
+    terminals: &[Retained<TerminalView>],
+    timeout: std::time::Duration,
+) {
+    let completions: Vec<_> = terminals
+        .iter()
+        .filter_map(|terminal| terminal.prepare_session_for_destroy())
+        .collect();
+    if completions.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    for completion in completions {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match completion.recv_timeout(remaining) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!("Daemon destroy before close failed: {error}"),
+            Err(error) => log::warn!("Timed out destroying daemon pane before close: {error}"),
+        }
+    }
+}
+
 fn is_managed_restricted_action(action: &Action) -> bool {
     matches!(
         action,
@@ -1429,6 +1456,12 @@ impl CtermWindow {
         self.ivars().pane_drag.borrow_mut().take();
         *self.ivars().active_terminal.borrow_mut() = None;
         let entries = self.ivars().panes.borrow_mut().drain().collect::<Vec<_>>();
+        let to_destroy: Vec<Retained<TerminalView>> = entries
+            .iter()
+            .filter(|entry| entry.terminal.should_destroy_on_remove())
+            .map(|entry| entry.terminal.clone())
+            .collect();
+        destroy_terminals_and_wait(&to_destroy, std::time::Duration::from_secs(2));
         for entry in entries {
             entry.terminal.removeFromSuperview();
             entry.frame.removeFromSuperview();
@@ -2165,8 +2198,15 @@ impl CtermWindow {
             return;
         }
 
+        let all_terminals: Vec<Retained<TerminalView>> = group_windows
+            .iter()
+            .flat_map(|w| w.terminal_views())
+            .collect();
         for w in &group_windows {
             w.remove_detached_layout_for_self();
+        }
+        destroy_terminals_and_wait(&all_terminals, std::time::Duration::from_secs(2));
+        for w in &group_windows {
             w.ivars().close_approved.set(true);
             w.close();
         }
@@ -2414,8 +2454,15 @@ impl CtermWindow {
                         None => Vec::new(),
                     }
                 };
+                let all_terminals: Vec<Retained<TerminalView>> = group_windows
+                    .iter()
+                    .flat_map(|w| w.terminal_views())
+                    .collect();
                 for w in &group_windows {
                     w.remove_detached_layout_for_self();
+                }
+                destroy_terminals_and_wait(&all_terminals, std::time::Duration::from_secs(2));
+                for w in &group_windows {
                     w.ivars().close_approved.set(true);
                     w.close();
                 }

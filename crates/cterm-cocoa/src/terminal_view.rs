@@ -94,6 +94,9 @@ struct ViewState {
     pty_closed: AtomicBool,
     /// Set when the view is being deallocated - threads should stop
     view_invalid: AtomicBool,
+    /// Set when a `Destroy` or `Detach` command has been queued so the daemon
+    /// reader awaits `cmd_task` instead of aborting it on teardown.
+    pending_shutdown_cmd: AtomicBool,
     /// Durable pane display title, updated by OSC only while it is unlocked.
     title: std::sync::RwLock<String>,
     /// Flag indicating title has changed and needs UI update
@@ -119,6 +122,7 @@ impl Default for ViewState {
             cursor_rearm: AtomicBool::new(false),
             pty_closed: AtomicBool::new(false),
             view_invalid: AtomicBool::new(false),
+            pending_shutdown_cmd: AtomicBool::new(false),
             title: std::sync::RwLock::new(String::new()),
             title_changed: AtomicBool::new(false),
             title_locked: AtomicBool::new(false),
@@ -226,7 +230,9 @@ enum DaemonCommand {
     Detach {
         completion: std::sync::mpsc::Sender<Result<(), String>>,
     },
-    Destroy,
+    Destroy {
+        completion: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+    },
     SetTitle(String),
     SetTabColor(String),
     SetTemplateName(String),
@@ -389,8 +395,12 @@ define_class!(
 
                 if self.ivars().destroy_on_remove.get() {
                     // A user-initiated close owns the session lifecycle.
-                    if let Some(ref tx) = *self.ivars().daemon_cmd_tx.borrow() {
-                        let _ = tx.send(DaemonCommand::Destroy);
+                    if let Some(tx) = self.ivars().daemon_cmd_tx.borrow_mut().take() {
+                        self.ivars()
+                            .state
+                            .pending_shutdown_cmd
+                            .store(true, Ordering::Release);
+                        let _ = tx.send(DaemonCommand::Destroy { completion: None });
                     }
                 }
 
@@ -2154,7 +2164,7 @@ impl TerminalView {
             let exit_notify = Arc::new(tokio::sync::Notify::new());
             let cmd_session = session.clone();
             let exit_notify_command = Arc::clone(&exit_notify);
-            tokio::spawn(async move {
+            let mut cmd_task = tokio::spawn(async move {
                 let mut cmd_rx = cmd_rx;
 
                 // Try to open a streaming-input RPC for low-latency keystroke
@@ -2235,10 +2245,14 @@ impl TerminalView {
                             let _ = completion.send(Ok(()));
                             break;
                         }
-                        DaemonCommand::Destroy => {
+                        DaemonCommand::Destroy { completion } => {
                             log::info!("Destroying daemon session");
-                            if let Err(e) = cmd_session.destroy().await {
+                            let result = cmd_session.destroy().await.map_err(|e| {
                                 log::error!("Failed to destroy daemon session: {}", e);
+                                e.to_string()
+                            });
+                            if let Some(completion) = completion {
+                                let _ = completion.send(result);
                             }
                             exit_notify_command.notify_one();
                             break;
@@ -2617,6 +2631,23 @@ impl TerminalView {
                 let _ = event_task.await;
             }
 
+            // Ensure any in-flight `Destroy` or `Detach` queued before
+            // `view_invalid` fired has a bounded chance to finish before the
+            // runtime and connection are dropped. On normal shell exit no
+            // shutdown command is pending, so abort immediately without lag.
+            if state.pending_shutdown_cmd.load(Ordering::Acquire) {
+                if tokio::time::timeout(Duration::from_secs(2), &mut cmd_task)
+                    .await
+                    .is_err()
+                {
+                    cmd_task.abort();
+                    let _ = cmd_task.await;
+                }
+            } else {
+                cmd_task.abort();
+                let _ = cmd_task.await;
+            }
+
             if pending_legacy_attaches > 0 {
                 session.release_legacy_attach(pending_legacy_attaches).await;
             }
@@ -2860,20 +2891,62 @@ impl TerminalView {
 
     /// Stop background view access and destroy the owning daemon session.
     pub fn destroy_session(&self) {
-        self.ivars().destroy_on_remove.set(true);
+        self.ivars().destroy_on_remove.set(false);
+        self.ivars()
+            .state
+            .pending_shutdown_cmd
+            .store(true, Ordering::Release);
         self.ivars()
             .state
             .view_invalid
             .store(true, Ordering::SeqCst);
-        if let Some(sender) = self.ivars().daemon_cmd_tx.borrow().as_ref() {
-            let _ = sender.send(DaemonCommand::Destroy);
+        if let Some(sender) = self.ivars().daemon_cmd_tx.borrow_mut().take() {
+            let _ = sender.send(DaemonCommand::Destroy { completion: None });
         }
         let _pty = self.ivars().terminal.lock().take_pty();
+    }
+
+    /// Whether removing this view should destroy its backing daemon session.
+    pub(crate) fn should_destroy_on_remove(&self) -> bool {
+        self.ivars().destroy_on_remove.get()
+    }
+
+    /// Stop background view access, queue `DestroySession`, and return a
+    /// receiver that completes once the daemon RPC returns (or the task exits).
+    pub fn prepare_session_for_destroy(
+        &self,
+    ) -> Option<std::sync::mpsc::Receiver<Result<(), String>>> {
+        self.ivars().destroy_on_remove.set(false);
+        self.ivars()
+            .state
+            .pending_shutdown_cmd
+            .store(true, Ordering::Release);
+        self.ivars()
+            .state
+            .view_invalid
+            .store(true, Ordering::SeqCst);
+        let _pty = self.ivars().terminal.lock().take_pty();
+        let sender = self.ivars().daemon_cmd_tx.borrow_mut().take()?;
+        let (completion, receiver) = std::sync::mpsc::channel();
+        if sender
+            .send(DaemonCommand::Destroy {
+                completion: Some(completion),
+            })
+            .is_ok()
+        {
+            Some(receiver)
+        } else {
+            None
+        }
     }
 
     /// Detach from the daemon session without destroying the PTY.
     pub fn detach_session(&self) {
         self.ivars().destroy_on_remove.set(false);
+        self.ivars()
+            .state
+            .pending_shutdown_cmd
+            .store(true, Ordering::Release);
         self.ivars()
             .state
             .view_invalid
@@ -2891,6 +2964,10 @@ impl TerminalView {
         &self,
     ) -> Option<std::sync::mpsc::Receiver<Result<(), String>>> {
         self.ivars().destroy_on_remove.set(false);
+        self.ivars()
+            .state
+            .pending_shutdown_cmd
+            .store(true, Ordering::Release);
         let sender = self.ivars().daemon_cmd_tx.borrow().clone()?;
         let (completion, receiver) = std::sync::mpsc::channel();
         if sender.send(DaemonCommand::Detach { completion }).is_err() {
