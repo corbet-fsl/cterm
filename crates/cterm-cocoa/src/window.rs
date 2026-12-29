@@ -6,12 +6,13 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::ClassType;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSAutoresizingMaskOptions, NSColor,
-    NSLayoutAttribute, NSLayoutConstraint, NSLayoutRelation, NSMenu, NSMenuItem, NSView, NSWindow,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTab,
-    NSWindowTabbingMode,
+    NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSAutoresizingMaskOptions, NSButton,
+    NSColor, NSLayoutAttribute, NSLayoutConstraint, NSLayoutRelation, NSMenu, NSMenuItem, NSView,
+    NSWindow, NSWindowButton, NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTab, NSWindowTabbingMode,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -55,6 +56,38 @@ enum AppAction {
     NewWindow,
     NextAlertedTab,
     OpenPreferences,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerformCloseRoute {
+    CloseGroup,
+    EndTab,
+}
+
+fn classify_perform_close(
+    is_titlebar_close: bool,
+    in_multi_tab_group: bool,
+    sender_is_button: bool,
+) -> PerformCloseRoute {
+    if is_titlebar_close {
+        PerformCloseRoute::CloseGroup
+    } else if in_multi_tab_group || sender_is_button {
+        PerformCloseRoute::EndTab
+    } else {
+        PerformCloseRoute::CloseGroup
+    }
+}
+
+fn resolve_active_tab_index(
+    group_len: usize,
+    selected_pos: Option<usize>,
+    emitted_indices: &[usize],
+) -> usize {
+    let target = selected_pos.filter(|&i| i < group_len).unwrap_or(0);
+    emitted_indices
+        .iter()
+        .position(|&idx| idx == target)
+        .unwrap_or(0)
 }
 
 /// Issue `DestroySession` for all given views in parallel and wait up to a
@@ -286,17 +319,56 @@ define_class!(
             }
         }
 
+        #[unsafe(method(performClose:))]
+        fn perform_close(&self, sender: Option<&AnyObject>) {
+            if crate::app::is_relaunching()
+                || self.ivars().close_approved.get()
+                || self.ivars().close_mode.get() != CocoaCloseMode::Configured
+            {
+                let _: () = unsafe { msg_send![super(self), performClose: sender] };
+                return;
+            }
+
+            let is_titlebar_close = sender
+                .zip(self.standardWindowButton(NSWindowButton::CloseButton))
+                .is_some_and(|(s, btn)| {
+                    std::ptr::eq(s as *const AnyObject, Retained::as_ptr(&btn) as *const AnyObject)
+                });
+            let in_multi_tab_group = self.tabGroup().is_some_and(|g| g.windows().len() > 1);
+            let sender_is_button =
+                sender.is_some_and(|s| unsafe { msg_send![s, isKindOfClass: NSButton::class()] });
+
+            match classify_perform_close(is_titlebar_close, in_multi_tab_group, sender_is_button) {
+                PerformCloseRoute::CloseGroup => {
+                    self.close_window_group(false);
+                }
+                PerformCloseRoute::EndTab => {
+                    self.ivars().close_mode.set(CocoaCloseMode::EndTab);
+                    let _: () = unsafe { msg_send![super(self), performClose: sender] };
+                }
+            }
+        }
+
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> objc2::runtime::Bool {
             if crate::app::is_relaunching() || self.ivars().close_approved.replace(false) {
                 return objc2::runtime::Bool::YES;
             }
 
-            let mode = self.ivars().close_mode.replace(CocoaCloseMode::Configured);
+            let mut mode = self.ivars().close_mode.replace(CocoaCloseMode::Configured);
+            // Defense-in-depth: if AppKit invokes `windowShouldClose:` directly
+            // for a tab close button in a multi-tab group, treat it as EndTab
+            // rather than detaching that single tab.
+            if mode == CocoaCloseMode::Configured
+                && self.tabGroup().is_some_and(|g| g.windows().len() > 1)
+            {
+                mode = CocoaCloseMode::EndTab;
+            }
             match mode {
                 CocoaCloseMode::Detach => return objc2::runtime::Bool::YES,
                 CocoaCloseMode::EndTab => {
                     if !self.ivars().confirm_close_with_running.get() {
+                        self.remove_detached_layout_for_self();
                         return objc2::runtime::Bool::YES;
                     }
                     self.begin_close_check(CloseTarget::Window, self.terminal_views());
@@ -1447,7 +1519,10 @@ impl CtermWindow {
                 self.layout_panes();
                 self.sync_active_terminal(true);
             }
-            Err(PaneLayoutError::LastPane) => self.performClose(None),
+            Err(PaneLayoutError::LastPane) => {
+                self.ivars().close_mode.set(CocoaCloseMode::EndTab);
+                self.performClose(None);
+            }
             Err(error) => log::warn!("Could not close pane: {error}"),
         }
     }
@@ -2125,6 +2200,48 @@ impl CtermWindow {
         Some(tab_state)
     }
 
+    /// Build a `WindowUpgradeState` for a tab group, preserving representative
+    /// geometry and the selected `active_tab`.
+    pub(crate) fn build_group_upgrade_state(
+        group: &[Retained<CtermWindow>],
+    ) -> Option<cterm_app::upgrade::WindowUpgradeState> {
+        let first = group.first()?;
+        let selected_ptr = first
+            .tabGroup()
+            .and_then(|tab_group| tab_group.selectedWindow())
+            .map(|window| Retained::as_ptr(&window));
+        let selected_pos = selected_ptr.and_then(|ptr| {
+            group
+                .iter()
+                .position(|window| Retained::as_ptr(window) as *const NSWindow == ptr)
+        });
+        let representative = &group[selected_pos.unwrap_or(0)];
+        let mut win_state = cterm_app::upgrade::WindowUpgradeState::new();
+        let frame = representative.frame();
+        win_state.x = frame.origin.x as i32;
+        win_state.y = frame.origin.y as i32;
+        win_state.width = frame.size.width as i32;
+        win_state.height = frame.size.height as i32;
+        win_state.maximized = representative.isZoomed();
+        win_state.fullscreen = representative
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen);
+
+        let mut emitted_indices = Vec::with_capacity(group.len());
+        for (idx, w) in group.iter().enumerate() {
+            if let Some(tab_state) = w.build_tab_upgrade_state(idx) {
+                emitted_indices.push(idx);
+                win_state.tabs.push(tab_state);
+            }
+        }
+        if win_state.tabs.is_empty() {
+            return None;
+        }
+        win_state.active_tab =
+            resolve_active_tab_index(group.len(), selected_pos, &emitted_indices);
+        Some(win_state)
+    }
+
     fn close_window_group(&self, force_end: bool) {
         let behavior = if force_end {
             WindowCloseBehavior::End
@@ -2162,20 +2279,7 @@ impl CtermWindow {
 
         if behavior == WindowCloseBehavior::Keep {
             if !crate::app::get_args().managed {
-                let mut win_state = cterm_app::upgrade::WindowUpgradeState::new();
-                let frame = self.frame();
-                win_state.x = frame.origin.x as i32;
-                win_state.y = frame.origin.y as i32;
-                win_state.width = frame.size.width as i32;
-                win_state.height = frame.size.height as i32;
-                win_state.maximized = self.isZoomed();
-                win_state.fullscreen = self.styleMask().contains(NSWindowStyleMask::FullScreen);
-                for (idx, w) in group_windows.iter().enumerate() {
-                    if let Some(tab_state) = w.build_tab_upgrade_state(idx) {
-                        win_state.tabs.push(tab_state);
-                    }
-                }
-                if !win_state.tabs.is_empty() {
+                if let Some(win_state) = Self::build_group_upgrade_state(&group_windows) {
                     let group_id = group_windows[0].window_layout_id();
                     cterm_app::session_layout::upsert_window_layout(group_id, win_state);
                 }
@@ -3104,5 +3208,30 @@ mod action_dispatch_tests {
                 "expected {action:?} to remain available"
             );
         }
+    }
+
+    #[test]
+    fn perform_close_routing_and_active_tab_resolution() {
+        assert_eq!(
+            classify_perform_close(true, true, true),
+            PerformCloseRoute::CloseGroup
+        );
+        assert_eq!(
+            classify_perform_close(false, true, false),
+            PerformCloseRoute::EndTab
+        );
+        assert_eq!(
+            classify_perform_close(false, false, true),
+            PerformCloseRoute::EndTab
+        );
+        assert_eq!(
+            classify_perform_close(false, false, false),
+            PerformCloseRoute::CloseGroup
+        );
+
+        assert_eq!(resolve_active_tab_index(3, Some(2), &[0, 1, 2]), 2);
+        assert_eq!(resolve_active_tab_index(3, Some(2), &[0, 2]), 1);
+        assert_eq!(resolve_active_tab_index(3, Some(1), &[0, 2]), 0);
+        assert_eq!(resolve_active_tab_index(3, None, &[0, 1, 2]), 0);
     }
 }

@@ -460,25 +460,15 @@ define_class!(
                 let groups = self.tracked_window_groups();
                 for group in &groups {
                     if let Some(first) = group.first() {
-                        let mut win_state = cterm_app::upgrade::WindowUpgradeState::new();
-                        let frame = first.frame();
-                        win_state.x = frame.origin.x as i32;
-                        win_state.y = frame.origin.y as i32;
-                        win_state.width = frame.size.width as i32;
-                        win_state.height = frame.size.height as i32;
-                        win_state.maximized = first.isZoomed();
-                        win_state.fullscreen =
-                            first.styleMask().contains(NSWindowStyleMask::FullScreen);
-                        for (idx, w) in group.iter().enumerate() {
-                            if let Some(tab_state) = w.build_tab_upgrade_state(idx) {
-                                win_state.tabs.push(tab_state);
+                        if !get_args().managed {
+                            if let Some(win_state) =
+                                CtermWindow::build_group_upgrade_state(group)
+                            {
+                                cterm_app::session_layout::upsert_window_layout(
+                                    first.window_layout_id(),
+                                    win_state,
+                                );
                             }
-                        }
-                        if !win_state.tabs.is_empty() && !get_args().managed {
-                            cterm_app::session_layout::upsert_window_layout(
-                                first.window_layout_id(),
-                                win_state,
-                            );
                         }
                     }
                     for w in group {
