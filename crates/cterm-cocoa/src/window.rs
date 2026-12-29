@@ -17,7 +17,7 @@ use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
-use cterm_app::config::{Config, ShortcutsConfig};
+use cterm_app::config::{Config, GeneralConfig, ShortcutsConfig, WindowCloseBehavior};
 use cterm_app::shortcuts::ShortcutManager;
 use cterm_app::upgrade::{PaneLaunchContext, PaneUpgradeState, TabUpgradeState};
 use cterm_app::{TemplateDaemonTarget, TemplateLaunchPlan};
@@ -36,9 +36,17 @@ struct NativePane {
     frame: Retained<PaneFrameView>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CocoaCloseMode {
+    Configured,
+    EndTab,
+    Detach,
+}
+
 #[derive(Clone, Copy)]
 enum CloseTarget {
     Window,
+    WindowGroup,
     Pane(PaneId),
 }
 
@@ -186,6 +194,10 @@ pub struct CtermWindowIvars {
     closed: Cell<bool>,
     close_query_in_progress: Cell<bool>,
     close_approved: Cell<bool>,
+    close_mode: Cell<CocoaCloseMode>,
+    on_window_close: Cell<WindowCloseBehavior>,
+    confirm_close_with_running: Cell<bool>,
+    window_id: String,
     pending_tab_color: RefCell<Option<String>>,
     quick_open: RefCell<Option<Retained<QuickOpenOverlay>>>,
     /// Whether this window has an active bell notification
@@ -249,15 +261,40 @@ define_class!(
 
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> objc2::runtime::Bool {
-            if crate::app::is_relaunching()
-                || self.ivars().close_approved.replace(false)
-                || !self.ivars().config.general.confirm_close_with_running
-            {
+            if crate::app::is_relaunching() || self.ivars().close_approved.replace(false) {
                 return objc2::runtime::Bool::YES;
             }
 
-            self.begin_close_check(CloseTarget::Window, self.terminal_views());
-            objc2::runtime::Bool::NO
+            let mode = self.ivars().close_mode.replace(CocoaCloseMode::Configured);
+            match mode {
+                CocoaCloseMode::Detach => return objc2::runtime::Bool::YES,
+                CocoaCloseMode::EndTab => {
+                    if !self.ivars().confirm_close_with_running.get() {
+                        return objc2::runtime::Bool::YES;
+                    }
+                    self.begin_close_check(CloseTarget::Window, self.terminal_views());
+                    return objc2::runtime::Bool::NO;
+                }
+                CocoaCloseMode::Configured => {
+                    let behavior = cterm_app::effective_window_close_behavior(
+                        self.ivars().on_window_close.get(),
+                        crate::app::get_args().managed,
+                    );
+                    if behavior == WindowCloseBehavior::Keep {
+                        self.save_detached_layout_for_self();
+                        for terminal in self.terminal_views() {
+                            terminal.detach_session();
+                        }
+                        return objc2::runtime::Bool::YES;
+                    }
+                    if !self.ivars().confirm_close_with_running.get() {
+                        self.remove_detached_layout_for_self();
+                        return objc2::runtime::Bool::YES;
+                    }
+                    self.begin_close_check(CloseTarget::Window, self.terminal_views());
+                    objc2::runtime::Bool::NO
+                }
+            }
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -299,6 +336,16 @@ define_class!(
         #[unsafe(method(closeTab:))]
         fn action_close_tab(&self, _sender: Option<&objc2::runtime::AnyObject>) {
             self.dispatch_action(&Action::CloseTab);
+        }
+
+        #[unsafe(method(closeWindow:))]
+        fn action_close_window(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            self.close_window_group(false);
+        }
+
+        #[unsafe(method(closeWindowAndEndShells:))]
+        fn action_close_window_and_end_shells(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            self.close_window_group(true);
         }
 
         #[unsafe(method(splitPaneHorizontal:))]
@@ -624,7 +671,7 @@ impl CtermWindow {
             Action::ResizePane(direction) => self.resize_active_pane(*direction),
             Action::TogglePaneZoom => self.toggle_active_pane_zoom(),
             Action::NewWindow => self.dispatch_app_action(AppAction::NewWindow),
-            Action::CloseWindow => self.performClose(None),
+            Action::CloseWindow => self.close_window_group(false),
             Action::Copy => {
                 if let Some(terminal) = self.active_terminal() {
                     terminal.copy_selection();
@@ -824,6 +871,10 @@ impl CtermWindow {
             closed: Cell::new(false),
             close_query_in_progress: Cell::new(false),
             close_approved: Cell::new(false),
+            close_mode: Cell::new(CocoaCloseMode::Configured),
+            on_window_close: Cell::new(config.general.on_window_close),
+            confirm_close_with_running: Cell::new(config.general.confirm_close_with_running),
+            window_id: uuid::Uuid::new_v4().to_string(),
             pending_tab_color: RefCell::new(pending_tab_color),
             quick_open: RefCell::new(None),
             has_active_bell: std::cell::Cell::new(false),
@@ -1316,13 +1367,14 @@ impl CtermWindow {
             )
         };
         if count <= 1 {
+            self.ivars().close_mode.set(CocoaCloseMode::EndTab);
             self.performClose(None);
             return;
         }
         let Some(active) = active else {
             return;
         };
-        if self.ivars().config.general.confirm_close_with_running {
+        if self.ivars().confirm_close_with_running.get() {
             let target = self.ivars().panes.borrow().active_id();
             self.begin_close_check(CloseTarget::Pane(target), vec![active]);
             return;
@@ -1336,6 +1388,7 @@ impl CtermWindow {
             return;
         };
         if self.ivars().panes.borrow().len() <= 1 {
+            self.ivars().close_mode.set(CocoaCloseMode::EndTab);
             self.performClose(None);
         } else {
             self.remove_pane(target);
@@ -1953,12 +2006,170 @@ impl CtermWindow {
         });
     }
 
-    /// Close current tab
+    /// Close current tab (always ends the tab's shell(s), prompting if configured).
     pub fn close_current_tab(&self) {
-        // With native tabbing, just close the window
-        // macOS will handle showing the next tab
-        // Use performClose to trigger windowShouldClose: delegate method
+        self.ivars().close_mode.set(CocoaCloseMode::EndTab);
         self.performClose(None);
+    }
+
+    /// Mark this tab's next `performClose:` as ending the tab's shell(s).
+    pub(crate) fn mark_end_tab_on_close(&self) {
+        self.ivars().close_mode.set(CocoaCloseMode::EndTab);
+    }
+
+    /// Detach every pane without destroying its daemon session and close.
+    pub(crate) fn detach_and_close_immediately(&self) {
+        for terminal in self.terminal_views() {
+            terminal.detach_session();
+        }
+        self.ivars().close_approved.set(true);
+        self.ivars().close_mode.set(CocoaCloseMode::Detach);
+        self.close();
+    }
+
+    /// Update live general preferences that affect window closing.
+    pub(crate) fn reload_general_config(&self, general: &GeneralConfig) {
+        self.ivars().on_window_close.set(general.on_window_close);
+        self.ivars()
+            .confirm_close_with_running
+            .set(general.confirm_close_with_running);
+    }
+
+    pub(crate) fn window_layout_id(&self) -> &str {
+        &self.ivars().window_id
+    }
+
+    fn save_detached_layout_for_self(&self) {
+        if crate::app::get_args().managed {
+            return;
+        }
+        let Some(tab_state) = self.build_tab_upgrade_state(0) else {
+            return;
+        };
+        let mut win_state = cterm_app::upgrade::WindowUpgradeState::new();
+        let frame = self.frame();
+        win_state.x = frame.origin.x as i32;
+        win_state.y = frame.origin.y as i32;
+        win_state.width = frame.size.width as i32;
+        win_state.height = frame.size.height as i32;
+        win_state.maximized = self.isZoomed();
+        win_state.fullscreen = self.styleMask().contains(NSWindowStyleMask::FullScreen);
+        win_state.tabs.push(tab_state);
+        win_state.active_tab = 0;
+        cterm_app::session_layout::upsert_window_layout(&self.ivars().window_id, win_state);
+    }
+
+    fn remove_detached_layout_for_self(&self) {
+        if crate::app::get_args().managed {
+            return;
+        }
+        cterm_app::session_layout::remove_window_layout(&self.ivars().window_id);
+        let ids: Vec<String> = self
+            .terminal_views()
+            .into_iter()
+            .filter_map(|tv| tv.session_id())
+            .collect();
+        cterm_app::session_layout::prune_sessions_from_layout(&ids);
+    }
+
+    pub(crate) fn build_tab_upgrade_state(&self, index: usize) -> Option<TabUpgradeState> {
+        let terminal_view = self.active_terminal()?;
+        let mut tab_state = TabUpgradeState::new(index as u64);
+        let title = self.title().to_string();
+        tab_state.title = title.clone();
+        if terminal_view.is_title_locked() {
+            tab_state.custom_title = Some(title);
+        }
+        tab_state.template_name = terminal_view.template_name();
+        tab_state.color = self.tab_color();
+        tab_state.session_id = terminal_view.session_id();
+        tab_state.cwd = terminal_view.foreground_cwd();
+        tab_state.keep_open = terminal_view.keep_open();
+        if let Some((layout, panes)) = self.pane_upgrade_state() {
+            tab_state.pane_layout = Some(layout);
+            tab_state.panes = panes;
+        }
+        Some(tab_state)
+    }
+
+    fn close_window_group(&self, force_end: bool) {
+        let behavior = if force_end {
+            WindowCloseBehavior::End
+        } else {
+            cterm_app::effective_window_close_behavior(
+                self.ivars().on_window_close.get(),
+                crate::app::get_args().managed,
+            )
+        };
+
+        let group_windows: Vec<Retained<CtermWindow>> = if let Some(tab_group) = self.tabGroup() {
+            let mut list = Vec::new();
+            for native_win in tab_group.windows().iter() {
+                let is_cterm: bool =
+                    unsafe { msg_send![&*native_win, isKindOfClass: objc2::class!(CtermWindow)] };
+                if is_cterm {
+                    if let Some(cw) = unsafe {
+                        Retained::retain(Retained::as_ptr(&native_win) as *mut CtermWindow)
+                    } {
+                        list.push(cw);
+                    }
+                }
+            }
+            list
+        } else {
+            match unsafe { Retained::retain(self as *const _ as *mut CtermWindow) } {
+                Some(cw) => vec![cw],
+                None => Vec::new(),
+            }
+        };
+
+        if group_windows.is_empty() {
+            return;
+        }
+
+        if behavior == WindowCloseBehavior::Keep {
+            if !crate::app::get_args().managed {
+                let mut win_state = cterm_app::upgrade::WindowUpgradeState::new();
+                let frame = self.frame();
+                win_state.x = frame.origin.x as i32;
+                win_state.y = frame.origin.y as i32;
+                win_state.width = frame.size.width as i32;
+                win_state.height = frame.size.height as i32;
+                win_state.maximized = self.isZoomed();
+                win_state.fullscreen = self.styleMask().contains(NSWindowStyleMask::FullScreen);
+                for (idx, w) in group_windows.iter().enumerate() {
+                    if let Some(tab_state) = w.build_tab_upgrade_state(idx) {
+                        win_state.tabs.push(tab_state);
+                    }
+                }
+                if !win_state.tabs.is_empty() {
+                    let group_id = group_windows[0].window_layout_id();
+                    cterm_app::session_layout::upsert_window_layout(group_id, win_state);
+                }
+            }
+            for w in &group_windows {
+                w.detach_and_close_immediately();
+            }
+            return;
+        }
+
+        // End mode: confirm only when a program is running in any tab/pane
+        // (always check for explicit "Close Window and End Its Shells", or
+        // when `confirm_close_with_running` is enabled in `on_window_close = "end"`).
+        if force_end || self.ivars().confirm_close_with_running.get() {
+            let all_terminals: Vec<Retained<TerminalView>> = group_windows
+                .iter()
+                .flat_map(|w| w.terminal_views())
+                .collect();
+            self.begin_close_check(CloseTarget::WindowGroup, all_terminals);
+            return;
+        }
+
+        for w in &group_windows {
+            w.remove_detached_layout_for_self();
+            w.ivars().close_approved.set(true);
+            w.close();
+        }
     }
 
     /// Get config reference
@@ -2175,8 +2386,39 @@ impl CtermWindow {
         }
         match target {
             CloseTarget::Window => {
+                self.remove_detached_layout_for_self();
                 self.ivars().close_approved.set(true);
                 self.performClose(None);
+            }
+            CloseTarget::WindowGroup => {
+                let group_windows: Vec<Retained<CtermWindow>> = if let Some(tab_group) =
+                    self.tabGroup()
+                {
+                    let mut list = Vec::new();
+                    for native_win in tab_group.windows().iter() {
+                        let is_cterm: bool = unsafe {
+                            msg_send![&*native_win, isKindOfClass: objc2::class!(CtermWindow)]
+                        };
+                        if is_cterm {
+                            if let Some(cw) = unsafe {
+                                Retained::retain(Retained::as_ptr(&native_win) as *mut CtermWindow)
+                            } {
+                                list.push(cw);
+                            }
+                        }
+                    }
+                    list
+                } else {
+                    match unsafe { Retained::retain(self as *const _ as *mut CtermWindow) } {
+                        Some(cw) => vec![cw],
+                        None => Vec::new(),
+                    }
+                };
+                for w in &group_windows {
+                    w.remove_detached_layout_for_self();
+                    w.ivars().close_approved.set(true);
+                    w.close();
+                }
             }
             CloseTarget::Pane(pane_id) => {
                 if self.ivars().panes.borrow().get(pane_id).is_some() {

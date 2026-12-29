@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cterm_app::config::{
     config_dir, save_config, Config, CursorStyleConfig, NewTabPosition, TabBarPosition,
-    TabBarVisibility, ToolShortcutEntry,
+    TabBarVisibility, ToolShortcutEntry, WindowCloseBehavior,
 };
 use cterm_app::{git_sync, PullResult};
 
@@ -156,6 +156,7 @@ pub struct PreferencesWindowIvars {
     on_save: RefCell<Option<Box<dyn Fn(Config)>>>,
     // General tab controls
     scrollback_field: RefCell<Option<Retained<NSTextField>>>,
+    on_window_close_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     confirm_close_checkbox: RefCell<Option<Retained<NSButton>>>,
     copy_on_select_checkbox: RefCell<Option<Retained<NSButton>>>,
     // Appearance tab controls
@@ -275,6 +276,7 @@ impl PreferencesWindow {
             config: RefCell::new(config.clone()),
             on_save: RefCell::new(Some(Box::new(on_save))),
             scrollback_field: RefCell::new(None),
+            on_window_close_popup: RefCell::new(None),
             confirm_close_checkbox: RefCell::new(None),
             copy_on_select_checkbox: RefCell::new(None),
             theme_popup: RefCell::new(None),
@@ -496,6 +498,22 @@ impl PreferencesWindow {
         *self.ivars().scrollback_field.borrow_mut() = Some(scrollback_row.1.clone());
         unsafe {
             stack.addArrangedSubview(&scrollback_row.0);
+        }
+
+        // When closing a window
+        let selected_close = match config.general.on_window_close {
+            WindowCloseBehavior::Keep => "keep",
+            WindowCloseBehavior::End => "end",
+        };
+        let window_close_row = self.create_label_popup_row(
+            mtm,
+            "When closing a window:",
+            &[("keep", "Keep shells running"), ("end", "End shells")],
+            selected_close,
+        );
+        *self.ivars().on_window_close_popup.borrow_mut() = Some(window_close_row.1.clone());
+        unsafe {
+            stack.addArrangedSubview(&window_close_row.0);
         }
 
         // Confirm close with running processes
@@ -1309,6 +1327,17 @@ impl PreferencesWindow {
             let value = field.stringValue().to_string();
             if let Ok(lines) = value.parse::<usize>() {
                 config.general.scrollback_lines = lines;
+            }
+        }
+        if let Some(ref popup) = *self.ivars().on_window_close_popup.borrow() {
+            if let Some(item) = popup.selectedItem() {
+                if let Some(obj) = item.representedObject() {
+                    let id: &NSString = unsafe { &*(&*obj as *const _ as *const NSString) };
+                    config.general.on_window_close = match id.to_string().as_str() {
+                        "end" => WindowCloseBehavior::End,
+                        _ => WindowCloseBehavior::Keep,
+                    };
+                }
             }
         }
         if let Some(ref checkbox) = *self.ivars().confirm_close_checkbox.borrow() {

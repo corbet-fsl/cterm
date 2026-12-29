@@ -302,9 +302,17 @@ fn create_file_menu(mtm: MainThreadMarker, managed: bool) -> Retained<NSMenuItem
     menu.addItem(&create_menu_item_with_key(
         mtm,
         "Close Window",
-        Some(sel!(performClose:)),
+        Some(sel!(closeWindow:)),
         "w",
         NSEventModifierFlags::Command.union(NSEventModifierFlags::Shift),
+    ));
+
+    // Close Window and End Its Shells
+    menu.addItem(&create_menu_item(
+        mtm,
+        "Close Window and End Its Shells",
+        Some(sel!(closeWindowAndEndShells:)),
+        "",
     ));
 
     let menu_item = NSMenuItem::new(mtm);

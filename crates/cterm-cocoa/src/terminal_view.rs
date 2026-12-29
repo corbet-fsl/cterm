@@ -2226,12 +2226,11 @@ impl TerminalView {
                             }
                         }
                         DaemonCommand::Detach { completion } => {
-                            let result = cmd_session.detach().await.map_err(|error| {
-                                log::warn!("Failed to detach daemon session: {error}");
-                                error.to_string()
-                            });
-                            let _ = completion.send(result);
+                            // Stream teardown decrements `attached_clients` on
+                            // the daemon side, so avoid issuing an extra
+                            // `DetachSession` RPC that would double-decrement.
                             exit_notify_command.notify_one();
+                            let _ = completion.send(Ok(()));
                             break;
                         }
                         DaemonCommand::Destroy => {
@@ -2858,6 +2857,20 @@ impl TerminalView {
             .store(true, Ordering::SeqCst);
         if let Some(sender) = self.ivars().daemon_cmd_tx.borrow().as_ref() {
             let _ = sender.send(DaemonCommand::Destroy);
+        }
+        let _pty = self.ivars().terminal.lock().take_pty();
+    }
+
+    /// Detach from the daemon session without destroying the PTY.
+    pub fn detach_session(&self) {
+        self.ivars().destroy_on_remove.set(false);
+        self.ivars()
+            .state
+            .view_invalid
+            .store(true, Ordering::SeqCst);
+        if let Some(sender) = self.ivars().daemon_cmd_tx.borrow().as_ref() {
+            let (completion, _receiver) = std::sync::mpsc::channel();
+            let _ = sender.send(DaemonCommand::Detach { completion });
         }
         let _pty = self.ivars().terminal.lock().take_pty();
     }

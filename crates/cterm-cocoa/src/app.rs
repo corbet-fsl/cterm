@@ -312,66 +312,89 @@ define_class!(
                 }
             }
 
-            // Try to reconnect to existing daemon sessions. Explicit child
-            // launches must never be replaced by an old session.
+            // Try to reconnect to detached daemon sessions (preserving saved
+            // windows, tabs, and split panes). Explicit child launches must
+            // never be replaced by an old session.
             if !get_args().requests_fresh_session() {
                 let config = self.ivars().config.borrow().clone();
                 let theme = self.ivars().theme.clone();
 
-                // Check if daemon has existing sessions (non-blocking, don't auto-start)
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
 
                 if let Ok(rt) = rt {
-                    let check = rt.block_on(cterm_app::daemon_reconnect::check_daemon_sessions());
-                    if let cterm_app::daemon_reconnect::ReconnectCheck::Available(sessions) = check {
-                        let running_count = sessions.iter().filter(|s| s.running).count();
-                        if running_count > 0 {
-                            log::info!("Found {} running daemon sessions, reconnecting...", running_count);
-                            // Reconnect to all sessions
-                            let reconnected = rt.block_on(
-                                cterm_app::daemon_reconnect::reconnect_all_sessions(),
-                            );
-                            if let Ok(reconnected) = reconnected {
-                                if !reconnected.is_empty() {
-                                    rt.block_on(detach_snapshot_handles(&reconnected));
-                                    let mut first = true;
-                                    for recon in reconnected {
-                                        let window = CtermWindow::from_daemon_with_screen(
-                                            mtm, &config, &theme, recon,
-                                        );
-                                        self.ivars().windows.borrow_mut().push(window.clone());
-                                        if first {
-                                            window.makeKeyAndOrderFront(None);
-                                            first = false;
-                                        } else {
-                                            // Add as tab to first window
-                                            if let Some(first_win) = self.ivars().windows.borrow().first().cloned() {
-                                                first_win.addTabbedWindow_ordered(
-                                                    &window,
-                                                    objc2_app_kit::NSWindowOrderingMode::Above,
-                                                );
-                                            }
-                                            window.makeKeyAndOrderFront(None);
-                                        }
+                    if let Some(plan) = rt.block_on(cterm_app::session_layout::plan_local_restore()) {
+                        let mut first_restored: Option<Retained<CtermWindow>> = None;
+                        for window_state in plan.windows {
+                            let mut restored_tabs = Vec::new();
+                            for (source_index, tab_state) in window_state.tabs.iter().enumerate() {
+                                let Some(window) = self.restore_upgrade_tab(
+                                    mtm,
+                                    &rt,
+                                    &config,
+                                    &theme,
+                                    tab_state,
+                                ) else {
+                                    continue;
+                                };
+                                if window_state.width > 0 && window_state.height > 0 {
+                                    let frame = NSRect::new(
+                                        NSPoint::new(window_state.x as f64, window_state.y as f64),
+                                        NSSize::new(
+                                            window_state.width as f64,
+                                            window_state.height as f64,
+                                        ),
+                                    );
+                                    window.setFrame_display(frame, true);
+                                }
+                                if let Some(ref color) = tab_state.color {
+                                    window.set_tab_color(Some(color));
+                                }
+                                restored_tabs.push((source_index, window));
+                            }
+                            if restored_tabs.is_empty() {
+                                continue;
+                            }
+                            let selected_index = restored_tabs
+                                .iter()
+                                .position(|(source_index, _)| *source_index == window_state.active_tab)
+                                .unwrap_or(0);
+                            let selected_window = restored_tabs[selected_index].1.clone();
+                            if restored_tabs.len() > 1 {
+                                if let Some(group) = restored_tabs[0].1.tabGroup() {
+                                    for (_, window) in restored_tabs.iter().skip(1) {
+                                        group.addWindow(window);
                                     }
-                                    if let Some(window) = self.ivars().windows.borrow().first() {
-                                        let args = get_args();
-                                        if args.maximized {
-                                            window.performZoom(None);
-                                        }
-                                        if args.fullscreen {
-                                            window.toggleFullScreen(None);
-                                        }
-                                    }
-                                    // Skip normal startup since we reconnected to existing sessions
-                                    #[allow(deprecated)]
-                                    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-                                    log::info!("Reconnected to daemon sessions, skipping normal startup");
-                                    return;
+                                    group.setSelectedWindow(Some(&selected_window));
                                 }
                             }
+                            for (_, window) in &restored_tabs {
+                                self.ivars().windows.borrow_mut().push(window.clone());
+                            }
+                            selected_window.makeKeyAndOrderFront(None);
+                            if window_state.maximized && !selected_window.isZoomed() {
+                                selected_window.performZoom(None);
+                            }
+                            if window_state.fullscreen {
+                                selected_window.toggleFullScreen(None);
+                            }
+                            if first_restored.is_none() {
+                                first_restored = Some(selected_window);
+                            }
+                        }
+                        if let Some(window) = first_restored {
+                            let args = get_args();
+                            if args.maximized && !window.isZoomed() {
+                                window.performZoom(None);
+                            }
+                            if args.fullscreen {
+                                window.toggleFullScreen(None);
+                            }
+                            #[allow(deprecated)]
+                            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+                            log::info!("Reconnected to detached daemon sessions, skipping normal startup");
+                            return;
                         }
                     }
                 }
@@ -429,67 +452,119 @@ define_class!(
                 return NSApplicationTerminateReply::TerminateNow;
             }
 
+            let close_behavior = cterm_app::effective_window_close_behavior(
+                self.ivars().config.borrow().general.on_window_close,
+                get_args().managed,
+            );
+            if close_behavior == cterm_app::WindowCloseBehavior::Keep {
+                let groups = self.tracked_window_groups();
+                for group in &groups {
+                    if let Some(first) = group.first() {
+                        let mut win_state = cterm_app::upgrade::WindowUpgradeState::new();
+                        let frame = first.frame();
+                        win_state.x = frame.origin.x as i32;
+                        win_state.y = frame.origin.y as i32;
+                        win_state.width = frame.size.width as i32;
+                        win_state.height = frame.size.height as i32;
+                        win_state.maximized = first.isZoomed();
+                        win_state.fullscreen =
+                            first.styleMask().contains(NSWindowStyleMask::FullScreen);
+                        for (idx, w) in group.iter().enumerate() {
+                            if let Some(tab_state) = w.build_tab_upgrade_state(idx) {
+                                win_state.tabs.push(tab_state);
+                            }
+                        }
+                        if !win_state.tabs.is_empty() && !get_args().managed {
+                            cterm_app::session_layout::upsert_window_layout(
+                                first.window_layout_id(),
+                                win_state,
+                            );
+                        }
+                    }
+                    for w in group {
+                        w.preserve_panes_for_upgrade();
+                    }
+                }
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+
             // Check if config says to confirm close with running processes
-            if !self
+            let confirmed = if !self
                 .ivars()
                 .config
                 .borrow()
                 .general
                 .confirm_close_with_running
             {
-                return NSApplicationTerminateReply::TerminateNow;
-            }
-
-            // Collect all windows with running processes
-            #[cfg(unix)]
-            let running_processes: Vec<String> = {
-                let windows = self.ivars().windows.borrow();
-                windows
-                    .iter()
-                    .flat_map(|window| window.terminal_views())
-                    .filter_map(|terminal| {
-                        #[cfg(unix)]
-                        {
-                            if terminal.has_foreground_process() {
-                                return terminal.foreground_process_name();
-                            }
-                        }
-                        if terminal.session_id().is_some() {
-                            return terminal.daemon_foreground_process_name();
-                        }
-                        None
-                    })
-                    .collect()
-            };
-
-            #[cfg(not(unix))]
-            let running_processes: Vec<String> = Vec::new();
-
-            if running_processes.is_empty() {
-                return NSApplicationTerminateReply::TerminateNow;
-            }
-
-            // Show confirmation dialog
-            let mtm = MainThreadMarker::from(self);
-            let alert = NSAlert::new(mtm);
-
-            let message = if running_processes.len() == 1 {
-                format!("\"{}\" is still running", running_processes[0])
+                true
             } else {
-                format!("{} processes are still running", running_processes.len())
+                // Collect all windows with running processes
+                #[cfg(unix)]
+                let running_processes: Vec<String> = {
+                    let windows = self.ivars().windows.borrow();
+                    windows
+                        .iter()
+                        .flat_map(|window| window.terminal_views())
+                        .filter_map(|terminal| {
+                            #[cfg(unix)]
+                            {
+                                if terminal.has_foreground_process() {
+                                    return terminal.foreground_process_name();
+                                }
+                            }
+                            if terminal.session_id().is_some() {
+                                return terminal.daemon_foreground_process_name();
+                            }
+                            None
+                        })
+                        .collect()
+                };
+
+                #[cfg(not(unix))]
+                let running_processes: Vec<String> = Vec::new();
+
+                if running_processes.is_empty() {
+                    true
+                } else {
+                    let mtm = MainThreadMarker::from(self);
+                    let alert = NSAlert::new(mtm);
+
+                    let message = if running_processes.len() == 1 {
+                        format!("\"{}\" is still running", running_processes[0])
+                    } else {
+                        format!("{} processes are still running", running_processes.len())
+                    };
+
+                    alert.setMessageText(&NSString::from_str(&message));
+                    alert.setInformativeText(&NSString::from_str(
+                        "Quitting will terminate the running process(es). Are you sure you want to quit?",
+                    ));
+                    alert.setAlertStyle(NSAlertStyle::Warning);
+
+                    alert.addButtonWithTitle(&NSString::from_str("Quit"));
+                    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+
+                    alert.runModal() == NSAlertFirstButtonReturn
+                }
             };
 
-            alert.setMessageText(&NSString::from_str(&message));
-            alert.setInformativeText(&NSString::from_str(
-                "Quitting will terminate the running process(es). Are you sure you want to quit?",
-            ));
-            alert.setAlertStyle(NSAlertStyle::Warning);
-
-            alert.addButtonWithTitle(&NSString::from_str("Quit"));
-            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-
-            let response = alert.runModal();
-            if response == NSAlertFirstButtonReturn {
+            if confirmed {
+                let windows = self.ivars().windows.borrow().clone();
+                let mut ended_ids = Vec::new();
+                for window in &windows {
+                    if !get_args().managed {
+                        cterm_app::session_layout::remove_window_layout(window.window_layout_id());
+                    }
+                    for terminal in window.terminal_views() {
+                        if let Some(sid) = terminal.session_id() {
+                            ended_ids.push(sid);
+                        }
+                        terminal.destroy_session();
+                    }
+                }
+                if !get_args().managed && !ended_ids.is_empty() {
+                    cterm_app::session_layout::prune_sessions_from_layout(&ended_ids);
+                }
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 NSApplicationTerminateReply::TerminateCancel
@@ -764,6 +839,14 @@ define_class!(
 
                     for window in windows_to_close {
                         // Use performClose to trigger windowShouldClose: for process check
+                        let is_cterm: bool = unsafe {
+                            msg_send![&*window, isKindOfClass: objc2::class!(CtermWindow)]
+                        };
+                        if is_cterm {
+                            let cterm_window: &CtermWindow =
+                                unsafe { &*(Retained::as_ptr(&window) as *const CtermWindow) };
+                            cterm_window.mark_end_tab_on_close();
+                        }
                         window.performClose(None);
                     }
                     log::info!("Closed other tabs");
@@ -1373,6 +1456,7 @@ impl AppDelegate {
         let delegate_ptr = self as *const AppDelegate as usize;
         let dedup_for_thread = dedup_key.clone();
 
+        let is_local = matches!(connect, ListenerConnect::Local);
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1394,6 +1478,9 @@ impl AppDelegate {
                     let (conn, event) = listener.next_event().await;
                     match event.event {
                         Some(cterm_proto::proto::daemon_event::Event::SessionCreated(c)) => {
+                            if is_local {
+                                continue;
+                            }
                             let Some(info) = c.session else { continue };
                             // Skip sessions we created ourselves.
                             if is_owned_session(&info.session_id) {
@@ -1578,12 +1665,20 @@ impl AppDelegate {
 
     fn apply_preferences_shortcuts(&self, config: Config) {
         let shortcuts = config.shortcuts;
-        self.ivars().config.borrow_mut().shortcuts = shortcuts.clone();
+        let general = config.general;
+        {
+            let mut cfg = self.ivars().config.borrow_mut();
+            cfg.shortcuts = shortcuts.clone();
+            cfg.general = general.clone();
+        }
 
         let windows = self.ivars().windows.borrow().clone();
         let terminal_count = windows
             .iter()
-            .map(|window| window.reload_shortcuts(&shortcuts))
+            .map(|window| {
+                window.reload_general_config(&general);
+                window.reload_shortcuts(&shortcuts)
+            })
             .sum::<usize>();
         log::info!(
             "Preferences saved; refreshed shortcuts for {} window(s) and {} terminal view(s)",
