@@ -9,6 +9,35 @@ is omitted for readability.
 
 ## [Unreleased]
 
+### Added
+
+- Unified `[general] on_window_close` setting (`"keep"` default, `"end"`)
+  across Linux (GTK), macOS (Cocoa), and Windows (Win32), also exposed in
+  Preferences → General and documented in `docs/configuration.md`.
+- Persisted window/tab/split layout store (`session_layout`) that restores
+  every running unattached shell on next start without stealing or duplicating
+  sessions another window is showing.
+- **File → Close Window and End Its Shells** on GTK, Cocoa, and Win32 (prompts
+  only if a program is still running in one of the window's panes).
+- **Running Shells...** management UI with an **End** button per shell on GTK
+  and Win32.
+- Windowless `cterm sessions` / `ctermd sessions` CLI (`list [--json]`,
+  `end <id>`, `end --all`, `-l/--socket`) usable over SSH without starting
+  `ctermd`.
+
+### Changed
+
+- Closing a window on GTK, Cocoa, or Win32 now detaches by default instead of
+  destroying daemon sessions; exiting a shell or closing a tab/pane still ends
+  it, and `ctermd` exits once its last shell ends with no active streams.
+- Local daemon event listeners no longer mirror sessions created by other local
+  windows or clients.
+- `ctermd` tracks `attached_clients` strictly from active output/screen streams
+  so stateless snapshot calls never leak counts across crashes or compositor
+  restarts, and auto-started `ctermd` calls `setsid()` on Unix.
+- README documents Linux logout (`systemd-logind` `KillUserProcesses` and
+  `$XDG_RUNTIME_DIR` removal) and compositor-restart behavior honestly.
+
 ## [0.1.0] - 2026-12-28
 
 ### Fixed

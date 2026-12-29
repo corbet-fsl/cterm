@@ -32,6 +32,14 @@ split_inherit_cwd = true
 # Number of lines to keep in scrollback buffer
 scrollback_lines = 10000
 
+# What happens to a window's shells when the window closes:
+#   "keep" (default) - detach and keep every shell running in ctermd;
+#                      the next start brings them back with tabs, splits, and titles
+#   "end"            - end the window's shells on close
+# Works the same on Linux (GTK), macOS (Cocoa), and Windows (Win32).
+# Also configurable in Preferences → General.
+on_window_close = "keep"
+
 # Ask for confirmation when closing with running processes
 confirm_close_with_running = true
 

@@ -150,6 +150,44 @@ environment value, or title creates a fresh session instead of reconnecting to
 an unrelated existing daemon session. `--maximized` and `--fullscreen` control
 the initial native window.
 
+### Managing running shells
+
+By default (`on_window_close = "keep"`), closing a window (window-manager close,
+**File → Close Window**, or **Quit**) detaches instead of ending its shells on
+Linux (GTK), macOS (Cocoa), and Windows (Win32). The next `cterm` start
+reattaches to every running unattached shell (preserving tabs, splits, and
+titles) without stealing or duplicating sessions another window is showing.
+There is no timeout and no automatic killing; exiting the shell or closing a tab
+or pane ends that shell, and `ctermd` exits once its last shell ends.
+
+Use **File → Close Window and End Its Shells** to end a window's shells right
+away (it asks only when a program is still running in one), or set
+`on_window_close = "end"` in `config.toml` / **Preferences → General**.
+Manage running shells without a window (for example over SSH) via:
+
+```bash
+cterm sessions list          # or ctermd sessions list
+cterm sessions list --json   # machine-readable output
+cterm sessions end <id>      # full ID or unique prefix
+cterm sessions end --all     # end every session on the daemon
+```
+
+On GTK and Win32, **File → Sessions → Running Shells...** lists running shells
+with an **End** button.
+
+**Linux logout and compositor restart:** `ctermd` has no Wayland connection, so
+it and its shells survive a plain compositor restart when the compositor does
+not tear down `ctermd`'s cgroup; the next `cterm` start reattaches to them. If a
+systemd-managed compositor unit owns `cterm`'s cgroup with
+`KillMode=control-group`, stopping that unit stops `ctermd` too. On logout,
+`ctermd` runs inside the login session rather than as a separate user service:
+with `systemd-logind` `KillUserProcesses=yes` it and its shells are killed at
+logout; even with `KillUserProcesses=no`, when your last login session ends
+without user lingering (`loginctl enable-linger`), `systemd-logind` removes
+`$XDG_RUNTIME_DIR` and deletes the default socket
+(`$XDG_RUNTIME_DIR/cterm/ctermd.sock`), so new clients cannot reconnect unless
+lingering is enabled or `--listen` places the socket outside `$XDG_RUNTIME_DIR`.
+
 ### Managed product mode
 
 Embedding packages can opt into a fail-closed, isolated runtime contract:
