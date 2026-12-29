@@ -68,6 +68,17 @@ impl TerminalServiceImpl {
         Arc::clone(&self.active_streams)
     }
 
+    /// Notify shutdown when the last session has ended and no client streams remain.
+    fn maybe_auto_shutdown(&self) {
+        if self.session_manager.session_count() == 0
+            && self.session_manager.had_sessions()
+            && self.active_streams.load(Ordering::Relaxed) == 0
+        {
+            log::info!("No sessions and no connected clients, shutting down daemon");
+            self.shutdown_notify.notify_one();
+        }
+    }
+
     fn track_active_stream<T, S>(
         &self,
         stream: S,
@@ -296,6 +307,7 @@ impl TerminalService for TerminalServiceImpl {
             .destroy_session(&req.session_id, req.signal)
             .await
             .map_err(Status::from)?;
+        self.maybe_auto_shutdown();
 
         Ok(Response::new(DestroySessionResponse { success: true }))
     }
@@ -1044,8 +1056,6 @@ impl TerminalService for TerminalServiceImpl {
             .get_session(&req.session_id)
             .map_err(Status::from)?;
 
-        session.attach();
-
         // Resize to client dimensions if provided
         if req.cols > 0 && req.rows > 0 {
             session.resize(req.cols as usize, req.rows as usize);
@@ -1086,17 +1096,13 @@ impl TerminalService for TerminalServiceImpl {
     ) -> Result<Response<DetachSessionResponse>, Status> {
         let req = request.into_inner();
 
-        // Decrement attached count if session still exists
-        if let Ok(session) = self.session_manager.get_session(&req.session_id) {
-            session.detach();
-        }
-
         if !req.keep_running {
             // Destroy the session
             self.session_manager
                 .destroy_session(&req.session_id, None)
                 .await
                 .map_err(Status::from)?;
+            self.maybe_auto_shutdown();
         }
 
         Ok(Response::new(DetachSessionResponse { success: true }))
@@ -1356,7 +1362,11 @@ impl TerminalService for TerminalServiceImpl {
             }
         });
 
-        let stream = self.track_active_stream(stream, || {});
+        session.attach();
+        let session_detach = session.clone();
+        let stream = self.track_active_stream(stream, move || {
+            session_detach.detach();
+        });
         Ok(Response::new(Box::pin(stream)))
     }
 

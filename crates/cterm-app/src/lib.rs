@@ -25,6 +25,7 @@ pub mod plugin_runtime;
 pub mod plugins;
 pub mod quick_open;
 pub mod session;
+pub mod session_layout;
 pub mod shortcuts;
 pub mod ssh_history;
 pub mod template_launch;
@@ -33,10 +34,10 @@ pub mod transfer_cli;
 pub mod upgrade;
 
 pub use config::{
-    background_sync, load_config, load_config_from_path, load_sticky_tabs, load_tool_shortcuts,
-    save_config, save_config_with_sync, save_sticky_tabs, save_tool_shortcuts,
-    set_config_dir_override, Config, NotificationConfig, ToolShortcutEntry, TransferConfig,
-    TransferConsentMode,
+    background_sync, effective_window_close_behavior, load_config, load_config_from_path,
+    load_sticky_tabs, load_tool_shortcuts, save_config, save_config_with_sync, save_sticky_tabs,
+    save_tool_shortcuts, set_config_dir_override, Config, NotificationConfig, ToolShortcutEntry,
+    TransferConfig, TransferConsentMode, WindowCloseBehavior,
 };
 pub use daemon_reconnect::{
     check_daemon_sessions, reconnect_all_sessions, ReconnectCheck, ReconnectedSession,

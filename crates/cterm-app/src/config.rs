@@ -317,6 +317,32 @@ impl Config {
     }
 }
 
+/// What happens to a window's daemon-backed shells when the window is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowCloseBehavior {
+    /// Detach from the daemon and keep every shell running (default).
+    #[default]
+    Keep,
+    /// End the window's shells on close.
+    End,
+}
+
+/// Resolve the effective window-close behavior.
+///
+/// Managed mode always ends its shells when the window closes so embedded
+/// products cannot leave hidden background processes behind.
+pub const fn effective_window_close_behavior(
+    configured: WindowCloseBehavior,
+    managed: bool,
+) -> WindowCloseBehavior {
+    if managed {
+        WindowCloseBehavior::End
+    } else {
+        configured
+    }
+}
+
 /// General settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -327,6 +353,9 @@ pub struct GeneralConfig {
     pub shell_args: Vec<String>,
     /// Scrollback buffer size
     pub scrollback_lines: usize,
+    /// What to do with shells when closing a window ("keep" or "end")
+    #[serde(default)]
+    pub on_window_close: WindowCloseBehavior,
     /// Confirm before closing with running process
     pub confirm_close_with_running: bool,
     /// Copy on select
@@ -354,6 +383,7 @@ impl Default for GeneralConfig {
             default_shell: None,
             shell_args: Vec::new(),
             scrollback_lines: 10000,
+            on_window_close: WindowCloseBehavior::default(),
             confirm_close_with_running: true,
             copy_on_select: false,
             working_directory: None,
@@ -2630,5 +2660,38 @@ foreground = { r = 1, g = 2, b = 3 }
         assert_eq!(colors.cursor, default.cursor);
         assert_eq!(colors.selection, default.selection);
         assert_eq!(colors.ansi, default.ansi);
+    }
+
+    #[test]
+    fn test_on_window_close_defaults_parses_and_roundtrips() {
+        let default_cfg = Config::default();
+        assert_eq!(
+            default_cfg.general.on_window_close,
+            WindowCloseBehavior::Keep
+        );
+
+        let keep_cfg: Config = toml::from_str("[general]\non_window_close = \"keep\"\n").unwrap();
+        assert_eq!(keep_cfg.general.on_window_close, WindowCloseBehavior::Keep);
+
+        let end_cfg: Config = toml::from_str("[general]\non_window_close = \"end\"\n").unwrap();
+        assert_eq!(end_cfg.general.on_window_close, WindowCloseBehavior::End);
+
+        let serialized = toml::to_string(&end_cfg).unwrap();
+        assert!(serialized.contains("on_window_close = \"end\""));
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.general.on_window_close, WindowCloseBehavior::End);
+
+        assert_eq!(
+            effective_window_close_behavior(WindowCloseBehavior::Keep, false),
+            WindowCloseBehavior::Keep
+        );
+        assert_eq!(
+            effective_window_close_behavior(WindowCloseBehavior::End, false),
+            WindowCloseBehavior::End
+        );
+        assert_eq!(
+            effective_window_close_behavior(WindowCloseBehavior::Keep, true),
+            WindowCloseBehavior::End
+        );
     }
 }

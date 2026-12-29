@@ -19,6 +19,12 @@ pub struct DaemonSessionInfo {
     pub cols: u32,
     pub rows: u32,
     pub running: bool,
+    pub attached_clients: u32,
+}
+
+/// Whether a daemon session is alive and not currently shown by any client.
+pub const fn is_unattached_running(running: bool, attached_clients: u32) -> bool {
+    running && attached_clients == 0
 }
 
 /// Result of checking for reconnectable daemon sessions
@@ -57,6 +63,7 @@ pub async fn check_daemon_sessions() -> ReconnectCheck {
                     cols: s.cols,
                     rows: s.rows,
                     running: s.running,
+                    attached_clients: s.attached_clients,
                 })
                 .collect(),
         ),
@@ -94,14 +101,27 @@ impl ReconnectedSession {
     }
 }
 
-/// Reconnect to all running daemon sessions.
+/// Reconnect to all running unattached daemon sessions.
 ///
-/// Returns a list of ReconnectedSessions including screen snapshots.
-/// The caller is responsible for creating terminal widgets/tabs for each.
+/// Sessions that already have an attached client (`attached_clients > 0`) are
+/// skipped so a second client never steals or duplicates another window's
+/// sessions.
 pub async fn reconnect_all_sessions() -> Result<Vec<ReconnectedSession>, ClientError> {
+    reconnect_unattached_sessions().await
+}
+
+/// Reconnect to all running unattached daemon sessions.
+pub async fn reconnect_unattached_sessions() -> Result<Vec<ReconnectedSession>, ClientError> {
     let socket_path = cterm_client::default_socket_path();
     let conn = DaemonConnection::connect_unix(&socket_path, false).await?;
-    reconnect_all_sessions_on(&conn).await
+    let sessions = conn.list_sessions().await?;
+    let attaches = sessions
+        .into_iter()
+        .filter(|s| is_unattached_running(s.running, s.attached_clients))
+        .map(|session_info| attach_session_from_info(&conn, session_info));
+
+    let results = futures::future::join_all(attaches).await;
+    Ok(results.into_iter().flatten().collect())
 }
 
 /// Attach to a single session described by a `SessionInfo` and build a

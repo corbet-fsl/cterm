@@ -1049,6 +1049,22 @@ impl DaemonConnection {
 
         log::info!("Starting ctermd: {}", Path::new(&ctermd).display());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+
+            // Run auto-started ctermd in its own session so process-group
+            // signals aimed at the UI process do not kill detached shells.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

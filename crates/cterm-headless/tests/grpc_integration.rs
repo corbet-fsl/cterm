@@ -1438,3 +1438,87 @@ async fn test_transfer_preauth_client_methods_roundtrip() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn test_attached_clients_tracks_active_streams_only() {
+    let server = CtermdServer::spawn();
+    let mut client = connect(&server.address()).await;
+
+    let session_id = client
+        .create_session(spawn_session_request())
+        .await
+        .expect("create_session failed")
+        .into_inner()
+        .session_id;
+
+    async fn get_attached(c: &mut TerminalServiceClient<Channel>, sid: &str) -> u32 {
+        c.get_session(GetSessionRequest {
+            session_id: sid.to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .session
+        .unwrap()
+        .attached_clients
+    }
+
+    assert_eq!(get_attached(&mut client, &session_id).await, 0);
+
+    // Stateless attach_session snapshot call does not bump attached_clients.
+    let _ = client
+        .attach_session(AttachSessionRequest {
+            session_id: session_id.clone(),
+            cols: 80,
+            rows: 24,
+            want_screen_snapshot: true,
+        })
+        .await
+        .expect("attach_session failed");
+    assert_eq!(get_attached(&mut client, &session_id).await, 0);
+
+    // Each live output stream increments and decrements attached_clients via RAII.
+    let stream1 = client
+        .stream_output(StreamOutputRequest {
+            session_id: session_id.clone(),
+            after_sequence: None,
+            fail_on_lag: false,
+        })
+        .await
+        .expect("stream_output 1 failed")
+        .into_inner();
+    assert_eq!(get_attached(&mut client, &session_id).await, 1);
+
+    let stream2 = client
+        .stream_output(StreamOutputRequest {
+            session_id: session_id.clone(),
+            after_sequence: None,
+            fail_on_lag: false,
+        })
+        .await
+        .expect("stream_output 2 failed")
+        .into_inner();
+    assert_eq!(get_attached(&mut client, &session_id).await, 2);
+
+    drop(stream1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(get_attached(&mut client, &session_id).await, 1);
+
+    drop(stream2);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(get_attached(&mut client, &session_id).await, 0);
+
+    // Destroying the last session with no active streams shuts the daemon down.
+    client
+        .destroy_session(DestroySessionRequest {
+            session_id,
+            signal: None,
+        })
+        .await
+        .expect("destroy_session failed");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        client.list_sessions(ListSessionsRequest {}).await.is_err(),
+        "daemon should have exited after destroying the last session"
+    );
+}
