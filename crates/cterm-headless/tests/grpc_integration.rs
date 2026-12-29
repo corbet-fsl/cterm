@@ -428,6 +428,13 @@ async fn test_create_and_list_sessions() {
     assert_eq!(create_response.get_ref().cols, 80);
     assert_eq!(create_response.get_ref().rows, 24);
 
+    // Keep the daemon alive across the post-destroy list check just like a UI client.
+    let _events = client
+        .stream_daemon_events(StreamDaemonEventsRequest {})
+        .await
+        .expect("stream_daemon_events failed")
+        .into_inner();
+
     // List sessions should now show one
     let response = client
         .list_sessions(ListSessionsRequest {})
@@ -974,6 +981,13 @@ async fn test_multiple_sessions() {
             .expect("create_session failed");
         session_ids.push(response.get_ref().session_id.clone());
     }
+
+    // Keep the daemon alive across the post-destroy list check just like a UI client.
+    let _events = client
+        .stream_daemon_events(StreamDaemonEventsRequest {})
+        .await
+        .expect("stream_daemon_events failed")
+        .into_inner();
 
     // List should show 3 sessions
     let response = client
