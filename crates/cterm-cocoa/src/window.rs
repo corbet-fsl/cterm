@@ -2284,6 +2284,27 @@ impl CtermWindow {
                     cterm_app::session_layout::upsert_window_layout(group_id, win_state);
                 }
             }
+            // Initiate detach across the whole tab group in parallel and wait
+            // on a shared deadline so stream teardown completes before close.
+            let completions: Vec<_> = group_windows
+                .iter()
+                .flat_map(|w| w.terminal_views())
+                .filter_map(|tv| tv.prepare_session_for_handoff())
+                .collect();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            for completion in completions {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match completion.recv_timeout(remaining) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => log::warn!("Daemon detach before close failed: {error}"),
+                    Err(error) => {
+                        log::warn!("Timed out detaching daemon pane before close: {error}")
+                    }
+                }
+            }
             for w in &group_windows {
                 w.detach_and_close_immediately();
             }

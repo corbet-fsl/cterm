@@ -88,6 +88,16 @@ fn pane_restore_state(tab: &TabUpgradeState) -> Option<(PaneLayout, Vec<PaneUpgr
     Some((PaneLayout::new(), vec![pane]))
 }
 
+/// Resolve which restored notebook page corresponds to `saved_active_tab`.
+/// Always returns a valid page index (falling back to `0` if the saved tab did
+/// not survive) so callers restore page 0 explicitly after appending tabs.
+fn restored_active_tab_index(restored_original_indices: &[usize], saved_active_tab: usize) -> u32 {
+    restored_original_indices
+        .iter()
+        .position(|&original_index| original_index == saved_active_tab)
+        .unwrap_or(0) as u32
+}
+
 /// Reconstruct a single window from a saved [`WindowUpgradeState`] by
 /// reattaching to every referenced daemon session (preserving tabs, splits,
 /// titles, colors, and geometry). Returns `None` if no tab could be restored.
@@ -209,25 +219,21 @@ pub(crate) fn restore_window_from_state(
             .set_default_size(window_state.width, window_state.height);
     }
 
-    let mut restored_active_tab = 0_u32;
-    let mut added_tabs = 0_u32;
+    let mut restored_original_indices = Vec::with_capacity(restored_tabs.len());
     for (original_index, tab_state, layout, sessions) in restored_tabs {
         if window.add_reconnected_pane_tab(tab_state, layout, sessions) {
-            if original_index == window_state.active_tab {
-                restored_active_tab = added_tabs;
-            }
-            added_tabs += 1;
+            restored_original_indices.push(original_index);
         }
     }
-    if added_tabs == 0 {
+    if restored_original_indices.is_empty() {
         log::warn!("No pane tabs could be built for window {window_idx}");
         window.window.close();
         return None;
     }
 
-    if restored_active_tab > 0 {
-        window.notebook.set_current_page(Some(restored_active_tab));
-    }
+    let restored_active_tab =
+        restored_active_tab_index(&restored_original_indices, window_state.active_tab);
+    window.select_restored_tab(restored_active_tab);
 
     if window_state.maximized {
         window.window.maximize();
@@ -331,5 +337,14 @@ mod tests {
         assert_eq!(panes.len(), 1);
         assert_eq!(panes[0].session_id.as_deref(), Some("legacy"));
         assert_eq!(panes[0].title, "shell");
+    }
+
+    #[test]
+    fn restored_active_tab_index_handles_zero_nonzero_and_missing() {
+        assert_eq!(restored_active_tab_index(&[0, 1, 2], 0), 0);
+        assert_eq!(restored_active_tab_index(&[0, 1, 2], 2), 2);
+        assert_eq!(restored_active_tab_index(&[0, 2], 2), 1);
+        assert_eq!(restored_active_tab_index(&[1, 2], 0), 0);
+        assert_eq!(restored_active_tab_index(&[0, 2], 1), 0);
     }
 }

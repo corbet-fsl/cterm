@@ -3743,6 +3743,23 @@ impl CtermWindow {
         );
     }
 
+    /// Unconditionally select `page` after restoring tabs so `active_tab == 0`
+    /// is never left stranded on the last appended tab.
+    pub(crate) fn select_restored_tab(&self, page: u32) {
+        self.notebook.set_current_page(Some(page));
+        let selected = self
+            .tabs
+            .borrow()
+            .get(page as usize)
+            .map(|tab| (tab.id, tab.title.clone(), Rc::clone(&tab.terminal)));
+        if let Some((tab_id, title, terminal)) = selected {
+            self.tab_bar.set_active(tab_id);
+            self.window.set_title(Some(&title));
+            save_window_layout_snapshot(&self.window, &self.notebook, &self.tabs);
+            terminal.widget().grab_focus();
+        }
+    }
+
     /// Collect one-shot stream-ready receivers from every pane in this window.
     pub(crate) fn take_pane_stream_readies(&self) -> Vec<std::sync::mpsc::Receiver<()>> {
         self.tabs

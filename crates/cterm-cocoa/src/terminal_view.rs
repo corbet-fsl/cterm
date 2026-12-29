@@ -2172,8 +2172,12 @@ impl TerminalView {
             // Detach must complete before the old UI exits during an upgrade,
             // otherwise the daemon retains a stale frontend attachment.
             let exit_notify = Arc::new(tokio::sync::Notify::new());
+            let detach_completion: Arc<
+                std::sync::Mutex<Option<std::sync::mpsc::Sender<Result<(), String>>>>,
+            > = Arc::new(std::sync::Mutex::new(None));
             let cmd_session = session.clone();
             let exit_notify_command = Arc::clone(&exit_notify);
+            let detach_completion_cmd = Arc::clone(&detach_completion);
             let mut cmd_task = tokio::spawn(async move {
                 let mut cmd_rx = cmd_rx;
 
@@ -2251,8 +2255,13 @@ impl TerminalView {
                             }
                         }
                         DaemonCommand::Detach { completion } => {
+                            // Signal completion only after the output stream and
+                            // connection have been dropped at the end of
+                            // `read_daemon_loop`.
+                            if let Ok(mut slot) = detach_completion_cmd.lock() {
+                                *slot = Some(completion);
+                            }
                             exit_notify_command.notify_one();
-                            let _ = completion.send(Ok(()));
                             break;
                         }
                         DaemonCommand::Destroy { completion } => {
@@ -2665,6 +2674,16 @@ impl TerminalView {
                 session.release_legacy_attach(pending_legacy_attaches).await;
             }
 
+            // Explicitly tear down the session and gRPC connection before
+            // acknowledging `Detach` so `ctermd` observes stream drop.
+            drop(session);
+            drop(conn);
+            if let Ok(mut slot) = detach_completion.lock() {
+                if let Some(completion) = slot.take() {
+                    let _ = completion.send(Ok(()));
+                }
+            }
+
             // Signal that the stream has ended
             state.pty_closed.store(true, Ordering::Relaxed);
         });
@@ -2976,8 +2995,9 @@ impl TerminalView {
         let _pty = self.ivars().terminal.lock().take_pty();
     }
 
-    /// Begin detaching this frontend for an upgrade without killing its session.
-    /// The receiver completes only after ctermd has decremented the attachment.
+    /// Begin detaching this frontend for an upgrade or keep-close without
+    /// killing its session. The receiver completes only after the output
+    /// stream and connection have been dropped.
     pub fn prepare_session_for_handoff(
         &self,
     ) -> Option<std::sync::mpsc::Receiver<Result<(), String>>> {
@@ -2986,7 +3006,7 @@ impl TerminalView {
             .state
             .pending_shutdown_cmd
             .store(true, Ordering::Release);
-        let sender = self.ivars().daemon_cmd_tx.borrow().clone()?;
+        let sender = self.ivars().daemon_cmd_tx.borrow_mut().take()?;
         let (completion, receiver) = std::sync::mpsc::channel();
         if sender.send(DaemonCommand::Detach { completion }).is_err() {
             log::warn!("Could not queue daemon detach before UI upgrade");
