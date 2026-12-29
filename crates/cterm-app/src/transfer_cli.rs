@@ -17,11 +17,12 @@ pub fn run_if_requested(args: &crate::cli::Args) -> Option<i32> {
     if args.command.is_some() {
         return None;
     }
-    let command = match args.subcommand.as_ref() {
-        Some(crate::cli::UiCommand::Transfer(command)) => command,
+    let result = match args.subcommand.as_ref() {
+        Some(crate::cli::UiCommand::Transfer(command)) => run(command),
+        Some(crate::cli::UiCommand::Sessions(command)) => crate::sessions_cli::run(command),
         None => return None,
     };
-    match run(command) {
+    match result {
         Ok(()) => Some(0),
         Err(error) => {
             eprintln!("cterm: {error:#}");

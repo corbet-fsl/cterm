@@ -26,6 +26,7 @@ pub mod plugins;
 pub mod quick_open;
 pub mod session;
 pub mod session_layout;
+pub mod sessions_cli;
 pub mod shortcuts;
 pub mod ssh_history;
 pub mod template_launch;

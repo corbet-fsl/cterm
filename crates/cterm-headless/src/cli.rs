@@ -53,6 +53,17 @@ pub struct Cli {
     /// Path to relaunch state file (internal, used during daemon relaunch)
     #[arg(long = "relaunch-state", hide = true)]
     pub relaunch_state: Option<String>,
+
+    /// Optional management subcommand (e.g. `ctermd sessions list`).
+    #[command(subcommand)]
+    pub subcommand: Option<DaemonCommand>,
+}
+
+/// Windowless management commands for `ctermd`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum DaemonCommand {
+    /// List or end running daemon sessions.
+    Sessions(cterm_app::cli::SessionsCommand),
 }
 
 impl Cli {
@@ -270,6 +281,28 @@ mod tests {
     fn test_default_socket_path() {
         let path = default_socket_path();
         assert!(path.to_string_lossy().contains("ctermd"));
+    }
+
+    #[test]
+    fn parses_sessions_subcommand() {
+        let cli = Cli::parse_from(["ctermd", "sessions", "list", "--json"]);
+        assert!(matches!(
+            cli.subcommand,
+            Some(DaemonCommand::Sessions(cterm_app::cli::SessionsCommand {
+                action: Some(cterm_app::cli::SessionsAction::List { json: true }),
+                ..
+            }))
+        ));
+
+        let cli = Cli::parse_from(["ctermd", "-l", "/tmp/d.sock", "sessions", "end", "--all"]);
+        assert_eq!(cli.socket_path.as_deref(), Some("/tmp/d.sock"));
+        assert!(matches!(
+            cli.subcommand,
+            Some(DaemonCommand::Sessions(cterm_app::cli::SessionsCommand {
+                action: Some(cterm_app::cli::SessionsAction::End { all: true, .. }),
+                ..
+            }))
+        ));
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]

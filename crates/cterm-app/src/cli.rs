@@ -144,6 +144,47 @@ pub struct Args {
 pub enum UiCommand {
     /// Manage decided-policy same-TTY transfer pre-authorizations.
     Transfer(TransferCommand),
+    /// List or end running daemon sessions.
+    Sessions(SessionsCommand),
+}
+
+/// `cterm sessions` / `ctermd sessions` arguments: list or end running
+/// daemon sessions without opening a window.
+#[derive(Debug, Clone, clap::Args)]
+pub struct SessionsCommand {
+    /// Daemon socket/pipe path (defaults to the local user daemon).
+    #[arg(short = 'l', long = "socket", value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+    /// Action to perform (defaults to `list`).
+    #[command(subcommand)]
+    pub action: Option<SessionsAction>,
+}
+
+/// Action for [`SessionsCommand`].
+#[derive(Debug, Clone, Subcommand)]
+pub enum SessionsAction {
+    /// List running daemon sessions.
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// End one session (by full ID or unique prefix) or all sessions.
+    End {
+        /// Session ID or unique prefix to end.
+        #[arg(
+            value_name = "SESSION_ID",
+            conflicts_with = "all",
+            required_unless_present = "all"
+        )]
+        session_id: Option<String>,
+        /// End every running session on the daemon.
+        #[arg(long, conflicts_with = "session_id")]
+        all: bool,
+        /// Signal number to send (default: SIGHUP on Unix).
+        #[arg(long)]
+        signal: Option<i32>,
+    },
 }
 
 /// `cterm transfer` arguments: mint, list, or revoke single-use consent
@@ -485,6 +526,69 @@ mod tests {
         // long-standing meaning; the subcommand only applies without
         // `--execute`.
         let args = Args::try_parse_from(["cterm", "--execute", "tool", "transfer"]).unwrap();
+        assert_eq!(args.command.as_deref(), Some("tool"));
+        assert!(crate::transfer_cli::run_if_requested(&args).is_none());
+    }
+
+    #[test]
+    fn parses_sessions_subcommand_actions() {
+        let args = Args::try_parse_from(["cterm", "sessions"]).unwrap();
+        let Some(UiCommand::Sessions(cmd)) = args.subcommand else {
+            panic!("expected sessions subcommand");
+        };
+        assert!(cmd.socket.is_none());
+        assert!(cmd.action.is_none());
+
+        let args = Args::try_parse_from([
+            "cterm",
+            "sessions",
+            "-l",
+            "/tmp/custom.sock",
+            "list",
+            "--json",
+        ])
+        .unwrap();
+        let Some(UiCommand::Sessions(cmd)) = args.subcommand else {
+            panic!("expected sessions subcommand");
+        };
+        assert_eq!(cmd.socket, Some(PathBuf::from("/tmp/custom.sock")));
+        assert!(matches!(
+            cmd.action,
+            Some(SessionsAction::List { json: true })
+        ));
+
+        let args = Args::try_parse_from(["cterm", "sessions", "end", "abc123"]).unwrap();
+        let Some(UiCommand::Sessions(cmd)) = args.subcommand else {
+            panic!("expected sessions subcommand");
+        };
+        assert!(matches!(
+            cmd.action,
+            Some(SessionsAction::End {
+                session_id: Some(ref id),
+                all: false,
+                signal: None,
+            }) if id == "abc123"
+        ));
+
+        let args = Args::try_parse_from(["cterm", "sessions", "end", "--all"]).unwrap();
+        let Some(UiCommand::Sessions(cmd)) = args.subcommand else {
+            panic!("expected sessions subcommand");
+        };
+        assert!(matches!(
+            cmd.action,
+            Some(SessionsAction::End {
+                session_id: None,
+                all: true,
+                signal: None,
+            })
+        ));
+
+        // Invalid combinations rejected.
+        assert!(Args::try_parse_from(["cterm", "sessions", "end"]).is_err());
+        assert!(Args::try_parse_from(["cterm", "sessions", "end", "abc", "--all"]).is_err());
+
+        // Execute child still wins over subcommand name.
+        let args = Args::try_parse_from(["cterm", "--execute", "tool", "sessions"]).unwrap();
         assert_eq!(args.command.as_deref(), Some("tool"));
         assert!(crate::transfer_cli::run_if_requested(&args).is_none());
     }

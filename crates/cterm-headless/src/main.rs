@@ -18,6 +18,18 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Handle windowless management subcommands before daemonizing or binding.
+    if let Some(cterm_headless::cli::DaemonCommand::Sessions(mut cmd)) = cli.subcommand {
+        if cmd.socket.is_none() {
+            cmd.socket = cli.socket_path.as_ref().map(std::path::PathBuf::from);
+        }
+        if let Err(error) = cterm_app::sessions_cli::run(&cmd) {
+            eprintln!("ctermd: {error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // Initialize logging
     let log_level = cli.log_level.parse().unwrap_or(log::LevelFilter::Info);
     env_logger::Builder::new()

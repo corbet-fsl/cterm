@@ -1301,6 +1301,28 @@ impl DaemonConnection {
             .ok_or_else(|| crate::error::ClientError::SessionNotFound(session_id.to_string()))
     }
 
+    /// Destroy a session on the daemon (optionally sending a specific signal).
+    pub async fn destroy_session_with_signal(
+        &self,
+        session_id: &str,
+        signal: Option<i32>,
+    ) -> Result<()> {
+        self.client
+            .lock()
+            .await
+            .destroy_session(DestroySessionRequest {
+                session_id: session_id.to_string(),
+                signal,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Destroy a session on the daemon using the default termination signal.
+    pub async fn destroy_session(&self, session_id: &str) -> Result<()> {
+        self.destroy_session_with_signal(session_id, None).await
+    }
+
     /// Attach to an existing session by ID
     pub async fn attach_session(
         &self,
