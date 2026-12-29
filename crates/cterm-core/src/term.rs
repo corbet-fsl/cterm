@@ -642,6 +642,14 @@ impl Terminal {
         self.pty.as_ref().and_then(|p| p.try_clone_reader().ok())
     }
 
+    /// Get an independent reader handle that preserves the local Unix `File`
+    /// for interruptible polling in daemon teardown.
+    pub fn pty_reader_handle(&self) -> Option<crate::pty::PtyReaderHandle> {
+        self.pty
+            .as_ref()
+            .and_then(|p| p.try_clone_reader_handle().ok())
+    }
+
     /// Get a cloned writer handle for the PTY (local PTYs and native SSH).
     ///
     /// A duplicated local PTY master fd is bidirectional; native SSH returns a

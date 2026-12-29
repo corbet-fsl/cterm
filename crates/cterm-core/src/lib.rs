@@ -73,7 +73,7 @@ pub use pointer_shape::{
 };
 #[cfg(unix)]
 pub use pty::save_original_nofile_limit;
-pub use pty::{Pty, PtyConfig, PtyError, PtySize, PtyWriterHandle};
+pub use pty::{Pty, PtyConfig, PtyError, PtyReaderHandle, PtySize, PtyWriterHandle};
 pub use screen::{
     AttributeChangeExtent, ClipboardOperation, ClipboardSelection, ColorQuery, CursorStyle,
     DesktopNotification, DesktopNotificationAction, FileTransferOperation, FrontendState,

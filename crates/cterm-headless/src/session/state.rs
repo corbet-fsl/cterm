@@ -1,6 +1,6 @@
 //! Session state management
 
-use crate::bridge::{PtyReader, PtyWriter};
+use crate::bridge::{PtyReader, PtyReaderShutdown, PtyWriter};
 use crate::error::Result;
 use cterm_app::{TtyTransferApprovalRequest, TtyTransferDirection};
 use cterm_core::screen::ScreenConfig;
@@ -19,19 +19,112 @@ use super::transfer_policy::DaemonTransferContext;
 use super::transfer_policy::SharedTransferContext;
 use super::tty_transfer::TtyTransferController;
 
-/// Reap a detached local child PID on a blocking thread so it never leaves a
-/// `<defunct>` zombie or stalls a Tokio worker.
+/// Try to reap `pid` without blocking; returns `true` if reaped or unknown.
 #[cfg(unix)]
-fn spawn_reap_pid(pid: i32) {
-    tokio::task::spawn_blocking(move || {
-        let mut status: libc::c_int = 0;
-        loop {
-            let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+fn try_reap_pid(pid: i32) -> bool {
+    let mut status: libc::c_int = 0;
+    loop {
+        let ret = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if ret == pid {
+            return true;
+        }
+        if ret == -1 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR) {
                 continue;
             }
-            break;
+            return true;
         }
+        return false;
+    }
+}
+
+/// Signal process groups for a terminating local child PID.
+#[cfg(unix)]
+fn signal_process_groups(pid: i32, fg_pgid: Option<i32>, signal: i32) {
+    let own_pgid = unsafe { libc::getpgrp() };
+    let send_cont = signal == libc::SIGHUP || signal == libc::SIGTERM;
+    if let Some(pg) = fg_pgid.filter(|&pg| pg > 0 && pg != pid && pg != own_pgid) {
+        unsafe {
+            libc::kill(-pg, signal);
+            if send_cont {
+                libc::kill(-pg, libc::SIGCONT);
+            }
+        }
+    }
+    if pid > 0 && pid != own_pgid {
+        unsafe {
+            libc::kill(-pid, signal);
+            if send_cont {
+                libc::kill(-pid, libc::SIGCONT);
+            }
+        }
+    }
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, signal);
+            if send_cont {
+                libc::kill(pid, libc::SIGCONT);
+            }
+        }
+    }
+}
+
+/// Reap a child that reached EOF without blocking Tokio runtime teardown.
+/// Uses a detached OS thread so a surviving child can never wedge `Runtime::drop`.
+#[cfg(unix)]
+fn spawn_reap_pid(pid: i32) {
+    if pid <= 0 || try_reap_pid(pid) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name(format!("pty-reaper-{pid}"))
+        .spawn(move || {
+            let mut status: libc::c_int = 0;
+            loop {
+                let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
+                if ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                    continue;
+                }
+                break;
+            }
+        });
+}
+
+/// Bounded terminator/reaper for an explicitly destroyed local session.
+///
+/// Polls `waitpid(WNOHANG)` briefly, escalates to `SIGKILL` across the child's
+/// process groups if it ignores the initial signal, and always returns within
+/// ~1s so `Runtime::drop` can never hang.
+#[cfg(unix)]
+fn spawn_terminate_reaper(pid: i32, fg_pgid: Option<i32>, signal: i32) {
+    if pid <= 0 || try_reap_pid(pid) {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let poll_interval = std::time::Duration::from_millis(10);
+        if signal != libc::SIGKILL {
+            for attempt in 0..50 {
+                if try_reap_pid(pid) {
+                    return;
+                }
+                if attempt == 5 {
+                    signal_process_groups(pid, fg_pgid, signal);
+                }
+                std::thread::sleep(poll_interval);
+            }
+            signal_process_groups(pid, fg_pgid, libc::SIGKILL);
+        } else {
+            signal_process_groups(pid, fg_pgid, libc::SIGKILL);
+        }
+        for _ in 0..50 {
+            if try_reap_pid(pid) {
+                return;
+            }
+            std::thread::sleep(poll_interval);
+        }
+        log::warn!("Timed out waiting for terminated child pid {pid} to exit");
     });
 }
 
@@ -277,6 +370,10 @@ pub struct SessionState {
     /// exists (which for SSH sessions is only after the connection is established).
     pty_writer: OnceLock<PtyWriter>,
 
+    /// Shutdown handle for the local PTY reader wakeup pipe so explicit destroy
+    /// closes the final duped master FD immediately.
+    reader_shutdown: parking_lot::Mutex<Option<PtyReaderShutdown>>,
+
     /// Fast-path flag used by the synchronized-update watchdog so idle
     /// sessions do not require taking the terminal lock.
     sync_update_active: AtomicBool,
@@ -366,6 +463,7 @@ impl SessionState {
             tty_transfer_prompt_registry: parking_lot::Mutex::new(HashMap::new()),
             transfer_preauths: parking_lot::Mutex::new(TransferPreAuthSet::default()),
             pty_writer: OnceLock::new(),
+            reader_shutdown: parking_lot::Mutex::new(None),
             sync_update_active: AtomicBool::new(false),
         });
 
@@ -419,6 +517,7 @@ impl SessionState {
             tty_transfer_prompt_registry: parking_lot::Mutex::new(HashMap::new()),
             transfer_preauths: parking_lot::Mutex::new(TransferPreAuthSet::default()),
             pty_writer: OnceLock::new(),
+            reader_shutdown: parking_lot::Mutex::new(None),
             sync_update_active: AtomicBool::new(false),
         })
     }
@@ -787,6 +886,7 @@ impl SessionState {
             tty_transfer_prompt_registry: parking_lot::Mutex::new(HashMap::new()),
             transfer_preauths: parking_lot::Mutex::new(TransferPreAuthSet::default()),
             pty_writer: OnceLock::new(),
+            reader_shutdown: parking_lot::Mutex::new(None),
             sync_update_active: AtomicBool::new(false),
         });
 
@@ -795,7 +895,7 @@ impl SessionState {
 
     /// Start the PTY reader task
     pub fn start_reader(self: &Arc<Self>) -> Result<Arc<Self>> {
-        let pty_reader = self.terminal.read().pty_reader();
+        let pty_reader = self.terminal.read().pty_reader_handle();
 
         if let Some(reader) = pty_reader {
             self.tty_transfer
@@ -846,10 +946,19 @@ impl SessionState {
                     }
                 }
             });
-            // Spawn the reader task - it will run until the PTY closes
+            // Spawn the reader task - it will run until the PTY closes or is shut down.
+            let (pty_reader, mut shutdown) = PtyReader::new_with_shutdown(reader);
+            if self.exited.load(Ordering::Acquire) {
+                shutdown.shutdown();
+            } else {
+                *self.reader_shutdown.lock() = Some(shutdown);
+            }
             tokio::spawn(async move {
-                let pty_reader = PtyReader::new(reader);
                 pty_reader.run(Arc::clone(&state)).await;
+                if let Some(writer) = state.pty_writer.get() {
+                    writer.close();
+                }
+                let _ = state.reader_shutdown.lock().take();
                 state.exited.store(true, Ordering::Release);
                 let exit_code = state.reap_after_eof();
                 // Notify subscribers that the process has exited
@@ -989,31 +1098,54 @@ impl SessionState {
     }
 
     /// Mark the session exited, tear down its SSH channel and `-L` forwards or
-    /// signal its local child, drop the PTY master fd, and reap the local PID
-    /// off-thread so no `<defunct>` shell leaks.
+    /// signal its local child process group(s), close all duped PTY master FDs
+    /// (owning PTY, writer thread, and reader poll loop), and reap the local PID
+    /// with a bounded off-thread reaper so no `<defunct>` shell or hanging
+    /// `Runtime::drop` can leak.
     pub fn terminate_and_reap(&self, signal: i32) {
         self.exited.store(true, Ordering::Release);
         self.prompt_registry.lock().clear();
 
-        let Some(mut pty) = self.terminal.write().take_pty() else {
+        let pty = self.terminal.write().take_pty();
+        let Some(mut pty) = pty else {
+            if let Some(writer) = self.pty_writer.get() {
+                writer.close();
+            }
+            if let Some(mut shutdown) = self.reader_shutdown.lock().take() {
+                shutdown.shutdown();
+            }
             return;
         };
 
         if let Some(closer) = pty.take_ssh_closer() {
             drop(pty);
+            if let Some(writer) = self.pty_writer.get() {
+                writer.close();
+            }
+            if let Some(mut shutdown) = self.reader_shutdown.lock().take() {
+                shutdown.shutdown();
+            }
             tokio::task::spawn_blocking(move || {
                 let _ = closer.close_channel();
             });
             return;
         }
 
-        let _ = pty.send_signal(signal);
+        #[cfg(unix)]
+        let fg_pgid = pty.foreground_process_group();
+        let _ = pty.terminate(signal);
         #[cfg(unix)]
         let pending_pid = pty.take_unreaped_pid();
         drop(pty);
+        if let Some(writer) = self.pty_writer.get() {
+            writer.close();
+        }
+        if let Some(mut shutdown) = self.reader_shutdown.lock().take() {
+            shutdown.shutdown();
+        }
         #[cfg(unix)]
         if let Some(pid) = pending_pid {
-            spawn_reap_pid(pid);
+            spawn_terminate_reaper(pid, fg_pgid, signal);
         }
     }
 
@@ -1958,5 +2090,89 @@ mod tests {
         assert!(session.is_running());
 
         let _ = release_tx.send(());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_session_ignoring_sighup_drops_runtime_promptly() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let pid = rt.block_on(async {
+                let manager = crate::session::SessionManager::new();
+                let session = manager
+                    .create_session(
+                        80,
+                        24,
+                        Some("/bin/sh".to_string()),
+                        vec!["-c".to_string(), "trap '' HUP; sleep 60".to_string()],
+                        None,
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap();
+                let pid = session.child_pid().expect("child pid");
+                // Allow /bin/sh to install the HUP trap before destroy.
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                manager.destroy_session(&session.id, None).await.unwrap();
+                pid
+            });
+            drop(rt);
+            // Process must be gone after bounded reaper completes.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("destroy_session or Runtime::drop hung for SIGHUP-ignoring child");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_session_with_detached_grandchild_holding_pty_drops_runtime_promptly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let pid_file_str = pid_file.display().to_string();
+        let script = format!(
+            "(setsid sleep 60 </dev/tty >/dev/tty 2>&1 & echo $! > '{pid_file_str}') & wait"
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let manager = crate::session::SessionManager::new();
+                let session = manager
+                    .create_session(
+                        80,
+                        24,
+                        Some("/bin/sh".to_string()),
+                        vec!["-c".to_string(), script],
+                        None,
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                manager.destroy_session(&session.id, None).await.unwrap();
+            });
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+        let result = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gc_pid) = raw.trim().parse::<i32>() {
+                unsafe {
+                    libc::kill(gc_pid, libc::SIGKILL);
+                }
+            }
+        }
+        result.expect("destroy_session or Runtime::drop hung with grandchild holding slave PTY");
     }
 }

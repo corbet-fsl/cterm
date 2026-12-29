@@ -339,6 +339,53 @@ mod unix {
             }
         }
 
+        /// Signal the foreground process group, the child's process group, and
+        /// (as fallback) the child PID itself. For `SIGHUP`/`SIGTERM`, also
+        /// send `SIGCONT` so stopped jobs receive the termination signal.
+        pub fn terminate(&self, signal: i32) -> io::Result<()> {
+            let fg_pgid = self.foreground_process_group();
+            let own_pgid = unsafe { libc::getpgrp() };
+            let child_pid = self.child_pid;
+            let mut sent_ok = false;
+            let mut last_err: Option<io::Error> = None;
+
+            let mut send_to = |target: i32, sig: i32| {
+                let ret = unsafe { libc::kill(target, sig) };
+                if ret == 0 {
+                    sent_ok = true;
+                } else {
+                    last_err = Some(io::Error::last_os_error());
+                }
+            };
+
+            let send_cont = signal == libc::SIGHUP || signal == libc::SIGTERM;
+            let fg_target = fg_pgid.filter(|&pg| pg > 0 && pg != child_pid && pg != own_pgid);
+            if let Some(pg) = fg_target {
+                send_to(-pg, signal);
+                if send_cont {
+                    let _ = unsafe { libc::kill(-pg, libc::SIGCONT) };
+                }
+            }
+            if child_pid > 0 && child_pid != own_pgid {
+                send_to(-child_pid, signal);
+                if send_cont {
+                    let _ = unsafe { libc::kill(-child_pid, libc::SIGCONT) };
+                }
+            }
+            if child_pid > 0 {
+                send_to(child_pid, signal);
+                if send_cont {
+                    let _ = unsafe { libc::kill(child_pid, libc::SIGCONT) };
+                }
+            }
+
+            if sent_ok {
+                Ok(())
+            } else {
+                Err(last_err.unwrap_or_else(|| io::Error::from_raw_os_error(libc::ESRCH)))
+            }
+        }
+
         /// Get the foreground process group ID of the terminal
         ///
         /// Returns the process group ID of the foreground process, or None if
@@ -518,22 +565,54 @@ mod unix {
                 return Err(PtyError::Create(Box::new(error)));
             }
 
+            // Synchronization pipe so the parent does not return (and possibly
+            // signal the child) until the child has installed its controlling
+            // terminal, become its own session/process-group leader, and reset
+            // signal dispositions/mask to defaults.
+            let mut sync_fds: [libc::c_int; 2] = [-1, -1];
+            if libc::pipe(sync_fds.as_mut_ptr()) < 0 {
+                let error = io::Error::last_os_error();
+                libc::close(master_fd);
+                libc::close(slave_fd);
+                return Err(PtyError::Create(Box::new(error)));
+            }
+            for &fd in &sync_fds {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+            let (sync_r, sync_w) = (sync_fds[0], sync_fds[1]);
+
             // Fork the process
             let pid = libc::fork();
 
             if pid < 0 {
+                libc::close(sync_r);
+                libc::close(sync_w);
                 libc::close(master_fd);
                 libc::close(slave_fd);
                 return Err(PtyError::Create(Box::new(io::Error::last_os_error())));
             }
 
             if pid == 0 {
+                libc::close(sync_r);
                 // Child process - setup_child never returns (it calls exec or exit)
-                Self::setup_child(slave_fd, master_fd, config);
+                Self::setup_child(slave_fd, master_fd, sync_w, config);
             }
 
             // Parent process
             libc::close(slave_fd);
+            libc::close(sync_w);
+            let mut ready: u8 = 0;
+            loop {
+                let ret = libc::read(sync_r, &mut ready as *mut u8 as *mut libc::c_void, 1);
+                if ret < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            libc::close(sync_r);
 
             Ok(Self {
                 master_fd,
@@ -544,7 +623,12 @@ mod unix {
         }
 
         /// Setup the child process (runs in the forked child)
-        unsafe fn setup_child(slave_fd: RawFd, master_fd: RawFd, config: &PtyConfig) -> ! {
+        unsafe fn setup_child(
+            slave_fd: RawFd,
+            master_fd: RawFd,
+            sync_w: RawFd,
+            config: &PtyConfig,
+        ) -> ! {
             // Close the master FD in child
             libc::close(master_fd);
 
@@ -553,6 +637,7 @@ mod unix {
             // The platform implementation handles the BSD-specific session setup
             // details that a hand-rolled setsid/TIOCSCTTY sequence misses.
             if libc::login_tty(slave_fd) < 0 {
+                libc::close(sync_w);
                 libc::_exit(1);
             }
 
@@ -575,6 +660,11 @@ mod unix {
             ] {
                 libc::signal(sig, libc::SIG_DFL);
             }
+
+            // Signal the parent that session setup and signal reset are complete.
+            let ok: u8 = 1;
+            let _ = libc::write(sync_w, &ok as *const u8 as *const libc::c_void, 1);
+            libc::close(sync_w);
 
             // Close all other inherited file descriptors (PTY masters from other
             // tabs, watchdog socket, etc.) so the child starts clean
@@ -667,8 +757,8 @@ mod unix {
     impl Drop for LocalPty {
         fn drop(&mut self) {
             if self.exit_status.is_none() && self.child_pid > 0 {
-                // Send SIGHUP to the child process and reap if already exited.
-                let _ = self.send_signal(libc::SIGHUP);
+                // Send SIGHUP to the child's process group(s) and reap if already exited.
+                let _ = self.terminate(libc::SIGHUP);
                 let mut status: libc::c_int = 0;
                 unsafe {
                     libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
@@ -1187,6 +1277,27 @@ enum WriterBackend {
 
 /// Independent write/control handle for a [`Pty`].
 ///
+/// Handle for reading PTY output from a dedicated blocking task.
+///
+/// On Unix local PTYs, exposing the raw `File` lets the daemon `poll()` it
+/// alongside a shutdown pipe so teardown can exit immediately and drop the
+/// final duped master FD even if a grandchild still holds the slave open.
+pub enum PtyReaderHandle {
+    #[cfg(unix)]
+    Local(std::fs::File),
+    Generic(Box<dyn Read + Send>),
+}
+
+impl Read for PtyReaderHandle {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Local(file) => file.read(buf),
+            Self::Generic(reader) => reader.read(buf),
+        }
+    }
+}
+
 /// For local PTYs this wraps a duplicated master fd / input pipe (resizes stay
 /// non-blocking `ioctl`/`ResizePseudoConsole` calls on the PTY itself). For
 /// native SSH sessions this wraps an [`crate::ssh::SshPtyWriter`] so blocking
@@ -1394,11 +1505,39 @@ impl Pty {
         }
     }
 
+    /// Terminate the child's foreground process group and session process group
+    /// on Unix local PTYs, falling back to `send_signal` for SSH and non-Unix.
+    pub fn terminate(&self, signal: i32) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            match &self.backend {
+                Backend::Local(p) => p.terminate(signal),
+                Backend::Ssh(p) => p.send_signal(signal),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.send_signal(signal)
+        }
+    }
+
     /// Clone an independent blocking reader over the PTY output.
     pub fn try_clone_reader(&self) -> io::Result<Box<dyn Read + Send>> {
         match &self.backend {
             Backend::Local(p) => Ok(Box::new(p.try_clone_reader()?)),
             Backend::Ssh(p) => p.try_clone_reader(),
+        }
+    }
+
+    /// Clone an independent reader handle that preserves the local Unix `File`
+    /// so daemon readers can interrupt blocking reads on teardown.
+    pub fn try_clone_reader_handle(&self) -> io::Result<PtyReaderHandle> {
+        match &self.backend {
+            #[cfg(unix)]
+            Backend::Local(p) => Ok(PtyReaderHandle::Local(p.try_clone_reader()?)),
+            #[cfg(not(unix))]
+            Backend::Local(p) => Ok(PtyReaderHandle::Generic(Box::new(p.try_clone_reader()?))),
+            Backend::Ssh(p) => Ok(PtyReaderHandle::Generic(p.try_clone_reader()?)),
         }
     }
 

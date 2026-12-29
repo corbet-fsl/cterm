@@ -3,5 +3,5 @@
 mod reader;
 mod writer;
 
-pub use reader::PtyReader;
+pub use reader::{PtyReader, PtyReaderShutdown};
 pub use writer::PtyWriter;

@@ -15,6 +15,7 @@
 //! non-functional, so dropping further bytes is the correct degradation.
 
 use cterm_core::{PtySize, PtyWriterHandle};
+use parking_lot::Mutex;
 use std::io::Write;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ enum WriterCommand {
 /// Routes PTY/SSH writes and (for SSH) window-change resizes to a dedicated
 /// blocking writer thread.
 pub struct PtyWriter {
-    tx: SyncSender<WriterCommand>,
+    tx: Mutex<Option<SyncSender<WriterCommand>>>,
     handles_resize: bool,
 }
 
@@ -39,8 +40,8 @@ impl PtyWriter {
     /// Spawn a writer thread that drains the queue into the given PTY/SSH `writer`.
     ///
     /// `session_id` is used only for logging. The thread exits when the [`PtyWriter`]
-    /// (and thus the sender) is dropped, or when a write fails (e.g. the child exited
-    /// and the PTY closed).
+    /// is closed or dropped, or when a write fails (e.g. the child exited and the
+    /// PTY closed).
     pub fn new(mut writer: PtyWriterHandle, session_id: String) -> Self {
         let handles_resize = writer.handles_resize();
         let (tx, rx) = sync_channel::<WriterCommand>(WRITE_QUEUE_CAP);
@@ -67,7 +68,10 @@ impl PtyWriter {
             })
             .expect("failed to spawn PTY writer thread");
 
-        Self { tx, handles_resize }
+        Self {
+            tx: Mutex::new(Some(tx)),
+            handles_resize,
+        }
     }
 
     #[cfg(test)]
@@ -97,7 +101,20 @@ impl PtyWriter {
             })
             .expect("failed to spawn test PTY writer thread");
 
-        Self { tx, handles_resize }
+        Self {
+            tx: Mutex::new(Some(tx)),
+            handles_resize,
+        }
+    }
+
+    fn sender(&self) -> Option<SyncSender<WriterCommand>> {
+        self.tx.lock().clone()
+    }
+
+    /// Disconnect the writer queue so the background thread exits and drops its
+    /// duplicated PTY master descriptor.
+    pub fn close(&self) {
+        let _ = self.tx.lock().take();
     }
 
     /// Whether resize operations should be enqueued on this writer thread.
@@ -107,7 +124,10 @@ impl PtyWriter {
 
     /// Enqueue a PTY resize without blocking.
     pub fn resize(&self, size: PtySize) {
-        match self.tx.try_send(WriterCommand::Resize(size)) {
+        let Some(tx) = self.sender() else {
+            return;
+        };
+        match tx.try_send(WriterCommand::Resize(size)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 log::warn!("PTY write queue full (resize dropped); backend stalled");
@@ -122,7 +142,10 @@ impl PtyWriter {
         if data.is_empty() {
             return;
         }
-        match self.tx.try_send(WriterCommand::Write(data.to_vec())) {
+        let Some(tx) = self.sender() else {
+            return;
+        };
+        match tx.try_send(WriterCommand::Write(data.to_vec())) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 log::warn!(
@@ -144,8 +167,11 @@ impl PtyWriter {
         if data.is_empty() {
             return true;
         }
+        let Some(tx) = self.sender() else {
+            return false;
+        };
         loop {
-            match self.tx.try_send(WriterCommand::Write(data)) {
+            match tx.try_send(WriterCommand::Write(data)) {
                 Ok(()) => return true,
                 Err(TrySendError::Full(WriterCommand::Write(returned))) => {
                     if Instant::now() >= deadline {
