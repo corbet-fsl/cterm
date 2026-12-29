@@ -561,6 +561,7 @@ fn is_fatal_connect_error(err: &ClientError) -> bool {
             | ClientError::ProtocolMismatch { .. }
             | ClientError::DaemonIdentityMismatch { .. }
             | ClientError::DaemonAuthenticationFailed
+            | ClientError::PermissionDenied(_)
     )
 }
 
@@ -879,18 +880,77 @@ impl DaemonConnection {
         }
     }
 
+    /// Validate that `socket_path` is a non-symlink Unix socket owned by `expected_uid`.
+    #[cfg(unix)]
+    fn validate_unix_socket_owner(socket_path: &Path, expected_uid: u32) -> Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let meta = match std::fs::symlink_metadata(socket_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ClientError::Connection(format!(
+                    "Socket not found: {}",
+                    socket_path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(ClientError::PermissionDenied(format!(
+                    "Cannot inspect daemon socket {}: {e}",
+                    socket_path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(ClientError::Connection(format!(
+                    "Cannot inspect daemon socket {}: {e}",
+                    socket_path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(ClientError::PermissionDenied(format!(
+                "Refusing to connect to symlink daemon socket: {}",
+                socket_path.display()
+            )));
+        }
+        if !meta.file_type().is_socket() {
+            return Err(ClientError::Connection(format!(
+                "Path is not a Unix socket: {}",
+                socket_path.display()
+            )));
+        }
+        if meta.uid() != expected_uid {
+            return Err(ClientError::PermissionDenied(format!(
+                "Refusing to connect to daemon socket {} owned by uid {} (expected {})",
+                socket_path.display(),
+                meta.uid(),
+                expected_uid
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn error_has_permission_denied(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut current = Some(error);
+        while let Some(err) = current {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                    return true;
+                }
+            }
+            current = err.source();
+        }
+        false
+    }
+
     /// Try to connect to an existing Unix socket
     #[cfg(unix)]
     async fn try_connect_unix(
         socket_path: &Path,
         managed: Option<&ManagedDaemonConfig>,
     ) -> Result<Self> {
-        if !socket_path.exists() {
-            return Err(ClientError::Connection(format!(
-                "Socket not found: {}",
-                socket_path.display()
-            )));
-        }
+        let expected_uid = unsafe { libc::geteuid() };
+        Self::validate_unix_socket_owner(socket_path, expected_uid)?;
 
         let owned_path = socket_path.to_owned();
         let endpoint = tonic::transport::Endpoint::try_from("http://[::]:0")
@@ -900,6 +960,17 @@ impl DaemonConnection {
                 let path = owned_path.clone();
                 async move {
                     let stream = tokio::net::UnixStream::connect(path).await?;
+                    let cred = stream.peer_cred()?;
+                    if cred.uid() != expected_uid {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "daemon peer uid {} does not match current uid {}",
+                                cred.uid(),
+                                expected_uid
+                            ),
+                        ));
+                    }
                     Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
                 }
             }));
@@ -910,7 +981,14 @@ impl DaemonConnection {
                     "connect timed out after {}s",
                     CONNECT_TIMEOUT.as_secs()
                 ))
-            })??;
+            })?
+            .map_err(|e| {
+                if Self::error_has_permission_denied(&e) {
+                    ClientError::PermissionDenied(e.to_string())
+                } else {
+                    ClientError::Transport(e)
+                }
+            })?;
 
         Self::handshake(channel, Some(socket_path.to_owned()), managed).await
     }
@@ -2306,5 +2384,27 @@ esac
             assert!(res.is_err());
             assert_eq!(starts.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_unix_socket_owner_rejects_mismatched_uid_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ctermd.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let euid = unsafe { libc::geteuid() };
+
+        assert!(DaemonConnection::validate_unix_socket_owner(&sock, euid).is_ok());
+        assert!(matches!(
+            DaemonConnection::validate_unix_socket_owner(&sock, euid.wrapping_add(1)),
+            Err(ClientError::PermissionDenied(_))
+        ));
+
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert!(matches!(
+            DaemonConnection::validate_unix_socket_owner(&link, euid),
+            Err(ClientError::PermissionDenied(_))
+        ));
     }
 }

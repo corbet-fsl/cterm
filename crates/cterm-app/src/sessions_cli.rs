@@ -153,6 +153,9 @@ async fn run_async(command: &SessionsCommand) -> Result<()> {
 
     let conn = match cterm_client::DaemonConnection::connect_unix(socket_path, false).await {
         Ok(conn) => conn,
+        Err(error @ cterm_client::ClientError::PermissionDenied(_)) => {
+            return Err(error.into());
+        }
         Err(error) => match action {
             SessionsAction::List { json: true } => {
                 println!("[]");
@@ -316,6 +319,38 @@ mod tests {
             lines[2].contains("12345678")
                 && lines[2].contains("detached")
                 && lines[2].contains("Untitled")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_cli_does_not_mask_permission_denied_for_list_or_end_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_sock = dir.path().join("real.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real_sock).unwrap();
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&real_sock, &link).unwrap();
+
+        let list_cmd = SessionsCommand {
+            socket: Some(link.clone()),
+            action: Some(SessionsAction::List { json: true }),
+        };
+        assert!(
+            run(&list_cmd).is_err(),
+            "list must fail on symlink socket instead of printing []"
+        );
+
+        let end_all_cmd = SessionsCommand {
+            socket: Some(link),
+            action: Some(SessionsAction::End {
+                session_id: None,
+                all: true,
+                signal: None,
+            }),
+        };
+        assert!(
+            run(&end_all_cmd).is_err(),
+            "end --all must fail on symlink socket instead of succeeding"
         );
     }
 }

@@ -2,6 +2,13 @@
 
 use std::path::PathBuf;
 
+/// Return true only when `path` is a directory owned by `expected_uid`.
+#[cfg(unix)]
+fn dir_owned_by_uid(path: &std::path::Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_dir() && meta.uid() == expected_uid)
+}
+
 /// Get the default socket path for ctermd.
 ///
 /// On macOS, returns a Unix socket path under `~/Library/Application Support/com.cterm.terminal/`.
@@ -9,34 +16,42 @@ use std::path::PathBuf;
 /// `$XDG_RUNTIME_DIR/cterm/` or `/tmp/`.
 /// On Windows, returns a named pipe path like `\\.\pipe\ctermd-{USERNAME}`.
 pub fn default_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    let euid = unsafe { libc::geteuid() };
+
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            let mut path = PathBuf::from(home);
-            path.push("Library/Application Support/com.cterm.terminal");
-            std::fs::create_dir_all(&path).ok();
-            path.push("ctermd.sock");
-            return path;
+            let home_path = std::path::Path::new(&home);
+            if dir_owned_by_uid(home_path, euid) {
+                let mut path = home_path.to_path_buf();
+                path.push("Library/Application Support/com.cterm.terminal");
+                std::fs::create_dir_all(&path).ok();
+                path.push("ctermd.sock");
+                return path;
+            }
         }
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
     {
-        // Prefer XDG_RUNTIME_DIR (per-user, tmpfs)
+        // Prefer XDG_RUNTIME_DIR (per-user, tmpfs) only when owned by our EUID.
         if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let path = runtime_socket_path(std::path::Path::new(&runtime_dir));
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).ok();
+            let runtime_path = std::path::Path::new(&runtime_dir);
+            if dir_owned_by_uid(runtime_path, euid) {
+                let path = runtime_socket_path(runtime_path);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).ok();
+                }
+                return path;
             }
-            return path;
         }
     }
 
-    // Fallback: /tmp/ctermd-{uid}.sock
+    // Fallback: /tmp/ctermd-{euid}.sock
     #[cfg(unix)]
     {
-        let uid = unsafe { libc::getuid() };
-        PathBuf::from(format!("/tmp/ctermd-{}.sock", uid))
+        PathBuf::from(format!("/tmp/ctermd-{}.sock", euid))
     }
 
     #[cfg(windows)]
@@ -68,5 +83,15 @@ mod tests {
             super::runtime_socket_path(runtime_dir),
             runtime_dir.join("cterm/ctermd.sock")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_owned_by_uid_rejects_mismatched_uid() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        assert!(super::dir_owned_by_uid(dir.path(), uid));
+        assert!(!super::dir_owned_by_uid(dir.path(), uid.wrapping_add(1)));
     }
 }

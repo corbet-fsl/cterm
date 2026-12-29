@@ -283,6 +283,63 @@ async fn run_tcp_server(
     Ok(())
 }
 
+/// Accept Unix socket connections only from peers matching `expected_uid`.
+#[cfg(unix)]
+struct PeerVerifiedUnixListenerStream {
+    listener: tokio::net::UnixListener,
+    expected_uid: u32,
+}
+
+#[cfg(unix)]
+impl PeerVerifiedUnixListenerStream {
+    fn new(listener: tokio::net::UnixListener) -> Self {
+        Self::with_expected_uid(listener, unsafe { libc::geteuid() })
+    }
+
+    fn with_expected_uid(listener: tokio::net::UnixListener, expected_uid: u32) -> Self {
+        Self {
+            listener,
+            expected_uid,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl tokio_stream::Stream for PeerVerifiedUnixListenerStream {
+    type Item = std::io::Result<tokio::net::UnixStream>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        loop {
+            match self.listener.poll_accept(cx) {
+                std::task::Poll::Ready(Ok((stream, _addr))) => match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == self.expected_uid => {
+                        return std::task::Poll::Ready(Some(Ok(stream)));
+                    }
+                    Ok(cred) => {
+                        log::warn!(
+                            "Rejecting Unix socket client with uid {} (expected {})",
+                            cred.uid(),
+                            self.expected_uid
+                        );
+                        drop(stream);
+                    }
+                    Err(error) => {
+                        log::warn!("Rejecting Unix socket client without peer_cred: {error}");
+                        drop(stream);
+                    }
+                },
+                std::task::Poll::Ready(Err(error)) => {
+                    return std::task::Poll::Ready(Some(Err(error)));
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
 /// Run the server on a Unix socket
 #[cfg(unix)]
 async fn run_unix_socket_server(
@@ -291,7 +348,6 @@ async fn run_unix_socket_server(
     shutdown_notify: Arc<Notify>,
 ) -> anyhow::Result<()> {
     use tokio::net::UnixListener;
-    use tokio_stream::wrappers::UnixListenerStream;
 
     let socket_path = Path::new(&config.socket_path);
     let authenticated = config.auth_secret.is_some();
@@ -326,17 +382,18 @@ async fn run_unix_socket_server(
 
     let listener = UnixListener::bind(socket_path)?;
 
-    // Set socket permissions to user-only
+    // Set socket permissions to user-only in both managed and non-managed modes.
     use std::os::unix::fs::PermissionsExt;
     let permission_result =
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o700));
-    if authenticated {
-        let validation = permission_result
-            .and_then(|()| cterm_proto::validate_private_daemon_socket(socket_path));
-        if let Err(error) = validation {
-            let _ = std::fs::remove_file(socket_path);
-            return Err(error.into());
-        }
+    let validation = if authenticated {
+        permission_result.and_then(|()| cterm_proto::validate_private_daemon_socket(socket_path))
+    } else {
+        permission_result
+    };
+    if let Err(error) = validation {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(error.into());
     }
 
     log::info!("Starting ctermd on Unix socket {}", config.socket_path);
@@ -354,7 +411,7 @@ async fn run_unix_socket_server(
         log::info!("Shutting down...");
     };
 
-    let incoming = UnixListenerStream::new(listener);
+    let incoming = PeerVerifiedUnixListenerStream::new(listener);
 
     Server::builder()
         .add_service(
@@ -769,5 +826,41 @@ mod tests {
         )
         .await
         .expect("dropping the last active stream should trigger auto-shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_verified_unix_listener_rejects_mismatched_uid_and_accepts_owner() {
+        use tokio::io::AsyncReadExt;
+        use tokio_stream::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("peer.sock");
+        let euid = unsafe { libc::geteuid() };
+
+        // Mismatched UID must be rejected (dropped immediately -> EOF on client).
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut rejecting =
+            PeerVerifiedUnixListenerStream::with_expected_uid(listener, euid.wrapping_add(1));
+        let mut client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let next =
+            tokio::time::timeout(std::time::Duration::from_millis(80), rejecting.next()).await;
+        assert!(next.is_err(), "mismatched peer UID must not be accepted");
+        let mut buf = [0u8; 8];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "rejected client stream must be closed");
+        drop(rejecting);
+        let _ = std::fs::remove_file(&sock);
+
+        // Matching UID must be accepted.
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut accepting = PeerVerifiedUnixListenerStream::with_expected_uid(listener, euid);
+        let _client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(1), accepting.next())
+            .await
+            .expect("matching peer UID timed out")
+            .expect("stream ended")
+            .expect("accept failed");
+        assert_eq!(accepted.peer_cred().unwrap().uid(), euid);
     }
 }

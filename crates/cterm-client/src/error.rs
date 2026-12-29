@@ -36,6 +36,9 @@ pub enum ClientError {
 
     #[error("Managed daemon authentication failed")]
     DaemonAuthenticationFailed,
+
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 /// Whether a gRPC stream status indicates `DATA_LOSS` (e.g. stream lag or
