@@ -609,6 +609,14 @@ impl TabEntry {
     }
 }
 
+static OPEN_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Win32CloseMode {
+    Configured,
+    EndShells,
+}
+
 /// Window state
 pub struct WindowState {
     pub hwnd: HWND,
@@ -666,6 +674,9 @@ pub struct WindowState {
     tty_file_transfer_close_pending: bool,
     /// Remote host connection manager
     pub remote_manager: cterm_client::RemoteManager,
+    window_id: String,
+    close_mode: Win32CloseMode,
+    destroy_sessions_on_destroy: bool,
     blink_clock: BlinkClock,
     blink_started: Instant,
 }
@@ -791,6 +802,9 @@ impl WindowState {
             tty_file_transfer_prompt_active: false,
             tty_file_transfer_close_pending: false,
             remote_manager: cterm_client::RemoteManager::new(),
+            window_id: uuid::Uuid::new_v4().to_string(),
+            close_mode: Win32CloseMode::Configured,
+            destroy_sessions_on_destroy: false,
             blink_clock: BlinkClock::default(),
             blink_started: Instant::now(),
         }
@@ -3832,10 +3846,17 @@ impl WindowState {
                 MenuAction::ManageRemotes => {
                     crate::remotes_dialog::show_remotes_dialog(self.hwnd.0 as *mut _);
                 }
+                MenuAction::CloseWindowAndEndShells => {
+                    self.close_mode = Win32CloseMode::EndShells;
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
                 MenuAction::NewTab
                 | MenuAction::NewWindow
                 | MenuAction::QuickOpen
                 | MenuAction::CloseTab
+                | MenuAction::CloseWindow
                 | MenuAction::Quit
                 | MenuAction::Copy
                 | MenuAction::Paste
@@ -5512,6 +5533,7 @@ pub fn create_window(config: &Config, theme: &Theme) -> windows::core::Result<HW
 
     // Install the state before changing window geometry: ShowWindow and the
     // fullscreen transition can synchronously dispatch WM_SIZE.
+    OPEN_WINDOWS.fetch_add(1, Ordering::SeqCst);
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -5713,14 +5735,8 @@ pub fn create_window_from_upgrade(
                     ) {
                         restored.push(pane);
                     }
-                    // attach_session fetched the snapshot and incremented the
-                    // daemon's client count. The pane reader owns a distinct
-                    // no-snapshot attachment, so release this temporary one.
-                    if let Err(error) = rt.block_on(handle.detach()) {
-                        log::warn!(
-                            "Failed to detach snapshot handle for session {session_id}: {error}"
-                        );
-                    }
+                    // `attach_session` does not increment `attached_clients`.
+                    let _ = handle;
                 }
                 Err(error) => {
                     log::error!("Failed to reconnect session {session_id}: {error}");
@@ -5782,6 +5798,7 @@ pub fn create_window_from_upgrade(
     }
 
     // Store state pointer in window
+    OPEN_WINDOWS.fetch_add(1, Ordering::SeqCst);
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -6070,9 +6087,8 @@ async fn run_daemon_io_loop(
                     }
                 }
                 DaemonCmd::Close => {
-                    if let Err(error) = cmd_session.detach().await {
-                        log::warn!("Failed to detach daemon session: {error}");
-                    }
+                    // Stream teardown decrements `attached_clients` on the
+                    // daemon side, so avoid an extra DetachSession RPC here.
                     exit_notify_command.notify_one();
                     break;
                 }
@@ -6945,16 +6961,62 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 tty_file_transfer_prompt_registry().cancel_window(hwnd.0 as usize);
                 return LRESULT(0);
             }
-            // Check if we should confirm before closing
-            if state.should_confirm_close() {
-                // Show confirmation dialog
-                let confirmed = crate::dialogs::show_confirm(
-                    hwnd.0 as *mut _,
-                    "Close cterm?",
-                    "A process is still running. Are you sure you want to close?",
-                );
-                if !confirmed {
-                    return LRESULT(0); // User cancelled, don't close
+            let mode = std::mem::replace(&mut state.close_mode, Win32CloseMode::Configured);
+            if state.skip_close_confirm {
+                state.destroy_sessions_on_destroy = false;
+            } else if state.tabs.is_empty() {
+                if !crate::get_args().managed {
+                    cterm_app::session_layout::remove_window_layout(&state.window_id);
+                }
+                state.destroy_sessions_on_destroy = false;
+            } else {
+                match mode {
+                    Win32CloseMode::EndShells => {
+                        if state.has_running_process() {
+                            let confirmed = crate::dialogs::show_confirm(
+                                hwnd.0 as *mut _,
+                                "Close window and end shells?",
+                                "A process is still running. End its shells and close this window?",
+                            );
+                            if !confirmed {
+                                return LRESULT(0);
+                            }
+                        }
+                        if !crate::get_args().managed {
+                            cterm_app::session_layout::remove_window_layout(&state.window_id);
+                        }
+                        state.destroy_sessions_on_destroy = true;
+                    }
+                    Win32CloseMode::Configured => {
+                        let behavior = cterm_app::effective_window_close_behavior(
+                            state.config.general.on_window_close,
+                            crate::get_args().managed,
+                        );
+                        if behavior == cterm_app::WindowCloseBehavior::Keep {
+                            if !crate::get_args().managed {
+                                cterm_app::session_layout::upsert_window_layout(
+                                    &state.window_id,
+                                    state.collect_upgrade_state(),
+                                );
+                            }
+                            state.destroy_sessions_on_destroy = false;
+                        } else {
+                            if state.should_confirm_close() {
+                                let confirmed = crate::dialogs::show_confirm(
+                                    hwnd.0 as *mut _,
+                                    "Close cterm?",
+                                    "A process is still running. Are you sure you want to close?",
+                                );
+                                if !confirmed {
+                                    return LRESULT(0);
+                                }
+                            }
+                            if !crate::get_args().managed {
+                                cterm_app::session_layout::remove_window_layout(&state.window_id);
+                            }
+                            state.destroy_sessions_on_destroy = true;
+                        }
+                    }
                 }
             }
             // Proceed with closing
@@ -6974,15 +7036,23 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             // Nested or late messages must never observe a pointer after state
             // teardown begins.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
-            if !state.skip_close_confirm {
+            if state.destroy_sessions_on_destroy {
                 for tab in &mut state.tabs {
                     for pane in tab.panes.values_mut() {
                         pane.destroy();
                     }
                 }
+            } else {
+                for tab in &mut state.tabs {
+                    for pane in tab.panes.values_mut() {
+                        pane.shutdown();
+                    }
+                }
             }
             drop(state);
-            unsafe { PostQuitMessage(0) };
+            if OPEN_WINDOWS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                unsafe { PostQuitMessage(0) };
+            }
             LRESULT(0)
         }
 

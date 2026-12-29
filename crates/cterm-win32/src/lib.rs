@@ -138,8 +138,28 @@ fn run_main_loop(
     // Register window class
     window::register_window_class()?;
 
-    // Create main window
-    let _hwnd = window::create_window(config, theme)?;
+    // Restore any detached daemon sessions (preserving saved windows, tabs,
+    // and split panes). Explicit child launches always open a fresh window.
+    let mut restored_any = false;
+    if !get_args().requests_fresh_session() {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            if let Some(plan) = rt.block_on(cterm_app::session_layout::plan_local_restore()) {
+                for window_state in &plan.windows {
+                    match window::create_window_from_upgrade(config, theme, window_state) {
+                        Ok(_hwnd) => restored_any = true,
+                        Err(e) => log::warn!("Failed to restore detached window: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    if !restored_any {
+        let _hwnd = window::create_window(config, theme)?;
+    }
 
     // Message loop
     let mut msg = MSG::default();

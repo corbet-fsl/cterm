@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::dialog_utils::*;
 use cterm_app::config::{
     config_dir, Config, CursorStyleConfig, NewTabPosition, TabBarPosition, TabBarVisibility,
+    WindowCloseBehavior,
 };
 use cterm_app::{git_sync, PullResult};
 
@@ -26,6 +27,7 @@ const IDC_SCROLLBACK_EDIT: i32 = 1010;
 const IDC_SCROLLBACK_SPIN: i32 = 1011;
 const IDC_CONFIRM_CLOSE: i32 = 1012;
 const IDC_COPY_ON_SELECT: i32 = 1013;
+const IDC_ON_WINDOW_CLOSE: i32 = 1014;
 
 // Control IDs - Appearance tab
 const IDC_THEME: i32 = 1020;
@@ -371,6 +373,29 @@ unsafe fn create_general_controls(hwnd: HWND, x: i32, y: i32, _w: i32, _h: i32) 
         300,
         20,
     ));
+
+    // When closing a window
+    cy += row_height + 6;
+    controls.push(create_label(
+        hwnd,
+        -1,
+        "When closing a window:",
+        x,
+        cy + 3,
+        label_width + 20,
+        18,
+    ));
+    let close_combo = create_combobox(
+        hwnd,
+        IDC_ON_WINDOW_CLOSE,
+        x + label_width + 30,
+        cy,
+        control_width,
+        22,
+    );
+    add_combobox_item(close_combo, "Keep shells running");
+    add_combobox_item(close_combo, "End shells");
+    controls.push(close_combo);
 
     DIALOG_STATE.with(|s| {
         if let Some(ref mut state) = *s.borrow_mut() {
@@ -1013,6 +1038,13 @@ fn populate_controls() {
             if let Some(&checkbox) = state.general_controls.get(4) {
                 set_checkbox_state(checkbox, config.general.copy_on_select);
             }
+            if let Some(&combo) = state.general_controls.get(6) {
+                let idx = match config.general.on_window_close {
+                    WindowCloseBehavior::Keep => 0,
+                    WindowCloseBehavior::End => 1,
+                };
+                set_combobox_selection(combo, idx);
+            }
 
             // Appearance tab
             if let Some(&combo) = state.appearance_controls.get(1) {
@@ -1143,6 +1175,12 @@ fn collect_config() -> Config {
             }
             if let Some(&checkbox) = state.general_controls.get(4) {
                 config.general.copy_on_select = get_checkbox_state(checkbox);
+            }
+            if let Some(&combo) = state.general_controls.get(6) {
+                config.general.on_window_close = match get_combobox_selection(combo) {
+                    Some(1) => WindowCloseBehavior::End,
+                    _ => WindowCloseBehavior::Keep,
+                };
             }
 
             // Appearance tab

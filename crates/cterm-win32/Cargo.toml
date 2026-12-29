@@ -57,6 +57,7 @@ clap.workspace = true
 tokio.workspace = true
 futures.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = [

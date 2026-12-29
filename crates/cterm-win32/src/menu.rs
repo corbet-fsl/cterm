@@ -195,6 +195,8 @@ pub enum MenuAction {
     QuickOpen = 1007,
     CloseTab = 1003,
     CloseOtherTabs = 1004,
+    CloseWindow = 1008,
+    CloseWindowAndEndShells = 1009,
     DockerPicker = 1005,
     Quit = 1006,
 
@@ -276,6 +278,8 @@ impl MenuAction {
             1007 => Some(Self::QuickOpen),
             1003 => Some(Self::CloseTab),
             1004 => Some(Self::CloseOtherTabs),
+            1008 => Some(Self::CloseWindow),
+            1009 => Some(Self::CloseWindowAndEndShells),
             1005 => Some(Self::DockerPicker),
             1006 => Some(Self::Quit),
             2001 => Some(Self::Copy),
@@ -351,6 +355,7 @@ impl MenuAction {
             Self::NewWindow => Some(Action::NewWindow),
             Self::QuickOpen => Some(Action::QuickOpenTemplate),
             Self::CloseTab => Some(Action::CloseTab),
+            Self::CloseWindow => Some(Action::CloseWindow),
             Self::Quit => Some(Action::CloseWindow),
             Self::Copy => Some(Action::Copy),
             Self::Paste => Some(Action::Paste),
@@ -388,6 +393,7 @@ impl MenuAction {
             Self::Tab9 => Some(Action::Tab(9)),
             Self::Preferences => Some(Action::OpenPreferences),
             Self::CloseOtherTabs
+            | Self::CloseWindowAndEndShells
             | Self::DockerPicker
             | Self::CopyHtml
             | Self::SetTitle
@@ -447,7 +453,7 @@ pub fn create_menu_bar(
             append_menu_item(
                 sessions_menu,
                 MenuAction::AttachSession,
-                "&Attach to Session...",
+                "&Running Shells...",
             );
             append_menu_item(sessions_menu, MenuAction::SSHConnect, "&SSH Remote...");
             append_menu_item(
@@ -459,6 +465,16 @@ pub fn create_menu_bar(
         }
 
         append_separator(file_menu);
+        append_menu_item(
+            file_menu,
+            MenuAction::CloseWindow,
+            "Close &Window\tCtrl+Shift+Q",
+        );
+        append_menu_item(
+            file_menu,
+            MenuAction::CloseWindowAndEndShells,
+            "Close Window and &End Its Shells",
+        );
         append_menu_item(file_menu, MenuAction::Quit, "&Quit\tAlt+F4");
         append_popup_menu(menu_bar, file_menu, "&File");
 

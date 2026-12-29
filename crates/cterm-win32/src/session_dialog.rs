@@ -23,9 +23,40 @@ use crate::dialog_utils::*;
 struct SessionEntry {
     session_id: String,
     title: String,
+    custom_title: String,
     cols: u32,
     rows: u32,
+    attached_clients: u32,
     running: bool,
+    has_foreground_process: bool,
+    foreground_process_name: String,
+}
+
+impl SessionEntry {
+    fn status_label(&self) -> &'static str {
+        if !self.running {
+            "Exited"
+        } else if self.attached_clients > 0 {
+            "Running (Attached)"
+        } else {
+            "Running (Detached)"
+        }
+    }
+
+    fn display_title(&self) -> String {
+        let base = if !self.custom_title.is_empty() {
+            self.custom_title.as_str()
+        } else if !self.title.is_empty() {
+            self.title.as_str()
+        } else {
+            "Untitled"
+        };
+        if self.has_foreground_process && !self.foreground_process_name.is_empty() {
+            format!("{base} ({})", self.foreground_process_name)
+        } else {
+            base.to_string()
+        }
+    }
 }
 
 struct SessionPickerState {
@@ -42,6 +73,7 @@ thread_local! {
 const IDC_SESSION_LIST: i32 = 1001;
 const IDC_SESSION_STATUS: i32 = 1002;
 const IDC_SESSION_REFRESH: i32 = 1003;
+const IDC_SESSION_END: i32 = 1004;
 
 /// Show the session picker dialog.
 ///
@@ -88,7 +120,7 @@ pub fn show_session_picker(parent: HWND) -> Option<String> {
     }
 }
 
-/// Query daemon sessions via tokio runtime
+/// Query daemon sessions via tokio runtime (never auto-starts the daemon).
 fn query_sessions() -> Result<Vec<SessionEntry>, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -96,9 +128,10 @@ fn query_sessions() -> Result<Vec<SessionEntry>, String> {
         .map_err(|e| format!("Failed to create runtime: {}", e))?;
 
     rt.block_on(async {
-        let conn = cterm_client::DaemonConnection::connect_local()
+        let socket = cterm_client::default_socket_path();
+        let conn = cterm_client::DaemonConnection::connect_unix(&socket, false)
             .await
-            .map_err(|e| format!("Failed to connect to daemon: {}", e))?;
+            .map_err(|e| format!("Daemon is not running: {}", e))?;
         let sessions = conn
             .list_sessions()
             .await
@@ -108,12 +141,35 @@ fn query_sessions() -> Result<Vec<SessionEntry>, String> {
             .map(|s| SessionEntry {
                 session_id: s.session_id,
                 title: s.title,
+                custom_title: s.custom_title,
                 cols: s.cols,
                 rows: s.rows,
+                attached_clients: s.attached_clients,
                 running: s.running,
+                has_foreground_process: s.has_foreground_process,
+                foreground_process_name: s.foreground_process_name,
             })
             .collect())
     })
+}
+
+fn end_daemon_session(session_id: &str) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to create runtime: {}", e))?;
+
+    rt.block_on(async {
+        let socket = cterm_client::default_socket_path();
+        let conn = cterm_client::DaemonConnection::connect_unix(&socket, false)
+            .await
+            .map_err(|e| format!("Failed to connect to daemon: {}", e))?;
+        conn.destroy_session(session_id)
+            .await
+            .map_err(|e| format!("Failed to end session: {}", e))
+    })?;
+    cterm_app::session_layout::prune_sessions_from_layout(&[session_id.to_string()]);
+    Ok(())
 }
 
 fn build_session_dialog_template() -> Vec<u8> {
@@ -137,7 +193,7 @@ fn build_session_dialog_template() -> Vec<u8> {
     // Class (default)
     template.extend_from_slice(&[0u8, 0]);
     // Title
-    let title = to_wide("Attach to Session");
+    let title = to_wide("Running Shells");
     for c in &title {
         template.extend_from_slice(&c.to_le_bytes());
     }
@@ -201,7 +257,7 @@ unsafe fn init_session_dialog(hwnd: HWND) {
     create_label(
         hwnd,
         -1,
-        "Select a daemon session to attach to:",
+        "Running daemon shells — attach or end a shell:",
         margin,
         margin,
         dlg_width - margin * 2,
@@ -251,8 +307,17 @@ unsafe fn init_session_dialog(hwnd: HWND) {
     );
     create_button(
         hwnd,
+        IDC_SESSION_END,
+        "End Shell",
+        margin + button_width + 10,
+        btn_y,
+        button_width,
+        button_height,
+    );
+    create_button(
+        hwnd,
         IDCANCEL,
-        "Cancel",
+        "Close",
         dlg_width - margin - button_width * 2 - 10,
         btn_y,
         button_width,
@@ -288,23 +353,17 @@ unsafe fn init_session_dialog(hwnd: HWND) {
         }
     });
 
-    // Disable Attach if no items
-    let attach_btn = get_dialog_item(hwnd, IDOK);
+    // Disable Attach/End if no items
     let has_selection = get_listview_selection(listview).is_some();
-    enable_control(attach_btn, has_selection);
+    enable_control(get_dialog_item(hwnd, IDOK), has_selection);
+    enable_control(get_dialog_item(hwnd, IDC_SESSION_END), has_selection);
 }
 
 fn populate_session_list(listview: HWND, sessions: &[SessionEntry]) {
     clear_listview(listview);
     for (i, session) in sessions.iter().enumerate() {
-        let status = if session.running { "Running" } else { "Exited" };
-        let idx = add_listview_item(listview, i as i32, status);
-        let title = if session.title.is_empty() {
-            "Untitled"
-        } else {
-            &session.title
-        };
-        set_listview_subitem(listview, idx, 1, title);
+        let idx = add_listview_item(listview, i as i32, session.status_label());
+        set_listview_subitem(listview, idx, 1, &session.display_title());
         set_listview_subitem(
             listview,
             idx,
@@ -319,6 +378,41 @@ fn populate_session_list(listview: HWND, sessions: &[SessionEntry]) {
     }
 }
 
+unsafe fn refresh_session_dialog(hwnd: HWND) {
+    let result = query_sessions();
+    SESSION_STATE.with(|s| {
+        if let Some(ref mut state) = *s.borrow_mut() {
+            match result {
+                Ok(sessions) => {
+                    state.sessions = sessions;
+                    state.error_message = None;
+                }
+                Err(e) => {
+                    state.sessions.clear();
+                    state.error_message = Some(e);
+                }
+            }
+        }
+    });
+    let listview = get_dialog_item(hwnd, IDC_SESSION_LIST);
+    let status = get_dialog_item(hwnd, IDC_SESSION_STATUS);
+    SESSION_STATE.with(|s| {
+        if let Some(ref state) = *s.borrow() {
+            if let Some(ref err) = state.error_message {
+                set_edit_text(status, err);
+            } else if state.sessions.is_empty() {
+                set_edit_text(status, "No running shells.");
+            } else {
+                set_edit_text(status, &format!("{} shell(s) found", state.sessions.len()));
+            }
+            populate_session_list(listview, &state.sessions);
+        }
+    });
+    let has_selection = get_listview_selection(listview).is_some();
+    enable_control(get_dialog_item(hwnd, IDOK), has_selection);
+    enable_control(get_dialog_item(hwnd, IDC_SESSION_END), has_selection);
+}
+
 unsafe fn handle_session_command(hwnd: HWND, id: i32) {
     match id {
         IDOK => {
@@ -330,43 +424,41 @@ unsafe fn handle_session_command(hwnd: HWND, id: i32) {
             EndDialog(hwnd, IDCANCEL as isize);
         }
         IDC_SESSION_REFRESH => {
-            // Re-query sessions
-            let result = query_sessions();
-            SESSION_STATE.with(|s| {
-                if let Some(ref mut state) = *s.borrow_mut() {
-                    match result {
-                        Ok(sessions) => {
-                            state.sessions = sessions;
-                            state.error_message = None;
-                        }
-                        Err(e) => {
-                            state.sessions.clear();
-                            state.error_message = Some(e);
-                        }
-                    }
-                }
-            });
-            // Refresh UI
+            refresh_session_dialog(hwnd);
+        }
+        IDC_SESSION_END => {
             let listview = get_dialog_item(hwnd, IDC_SESSION_LIST);
-            let status = get_dialog_item(hwnd, IDC_SESSION_STATUS);
-            SESSION_STATE.with(|s| {
-                if let Some(ref state) = *s.borrow() {
-                    if let Some(ref err) = state.error_message {
-                        set_edit_text(status, err);
-                    } else if state.sessions.is_empty() {
-                        set_edit_text(status, "No sessions available.");
-                    } else {
-                        set_edit_text(
-                            status,
-                            &format!("{} session(s) found", state.sessions.len()),
-                        );
-                    }
-                    populate_session_list(listview, &state.sessions);
-                }
+            let Some(idx) = get_listview_selection(listview) else {
+                return;
+            };
+            let selected = SESSION_STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .and_then(|state| state.sessions.get(idx as usize).cloned())
             });
-            let attach_btn = get_dialog_item(hwnd, IDOK);
-            let has_selection = get_listview_selection(listview).is_some();
-            enable_control(attach_btn, has_selection);
+            let Some(entry) = selected else {
+                return;
+            };
+            if entry.has_foreground_process {
+                let proc_name = if entry.foreground_process_name.is_empty() {
+                    "a process"
+                } else {
+                    entry.foreground_process_name.as_str()
+                };
+                let confirmed = crate::dialogs::show_confirm(
+                    hwnd as *mut _,
+                    "End shell?",
+                    &format!("\"{proc_name}\" is still running. End this shell anyway?"),
+                );
+                if !confirmed {
+                    return;
+                }
+            }
+            if let Err(err) = end_daemon_session(&entry.session_id) {
+                set_edit_text(get_dialog_item(hwnd, IDC_SESSION_STATUS), &err);
+                return;
+            }
+            refresh_session_dialog(hwnd);
         }
         _ => {}
     }
