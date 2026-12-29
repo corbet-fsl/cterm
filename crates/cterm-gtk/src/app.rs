@@ -86,9 +86,14 @@ pub fn build_ui(app: &Application) {
             .build();
 
         if let Ok(rt) = rt {
-            if let Some(plan) = rt.block_on(cterm_app::session_layout::plan_local_restore()) {
+            if let Some(mut restore) = rt.block_on(cterm_app::session_layout::begin_local_restore())
+            {
                 let mut restored_any = false;
-                for (window_idx, window_state) in plan.windows.into_iter().enumerate() {
+                let mut stream_readies = Vec::new();
+                for (window_idx, window_state) in std::mem::take(&mut restore.plan.windows)
+                    .into_iter()
+                    .enumerate()
+                {
                     if let Some(window) = crate::upgrade_receiver::restore_window_from_state(
                         app,
                         &rt,
@@ -98,6 +103,7 @@ pub fn build_ui(app: &Application) {
                         window_state,
                         window_idx,
                     ) {
+                        stream_readies.extend(window.take_pane_stream_readies());
                         if !restored_any {
                             if args.maximized {
                                 window.window.maximize();
@@ -113,6 +119,11 @@ pub fn build_ui(app: &Application) {
                         restored_any = true;
                     }
                 }
+                cterm_app::session_layout::wait_for_stream_ready(
+                    stream_readies,
+                    std::time::Duration::from_secs(2),
+                );
+                drop(restore);
                 if restored_any {
                     log::info!("Reconnected to detached daemon sessions, skipping normal startup");
                     return;

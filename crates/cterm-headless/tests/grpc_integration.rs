@@ -1877,3 +1877,134 @@ async fn test_frontend_attach_sequence_balances_v010_and_current_daemon() {
     run_frontend_attach_cycle(&current_addr).await;
     current_task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_concurrent_local_restore_serializes_and_preserves_layout_on_crash() {
+    use cterm_app::session_layout::{
+        begin_local_restore_at, layout_file_path_for, save_layout_at, DetachedLayout,
+        SavedWindowEntry,
+    };
+    use cterm_app::upgrade::{TabUpgradeState, WindowUpgradeState};
+    use cterm_headless::proto::terminal_service_server::TerminalServiceServer;
+    use tokio_stream::wrappers::UnixListenerStream;
+
+    let temp = tempfile::tempdir().unwrap();
+    let sock_path = temp.path().join("ctermd.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let sessions = std::sync::Arc::new(cterm_headless::session::SessionManager::new());
+    let service = cterm_headless::service::TerminalServiceImpl::new(
+        sessions.clone(),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    let server_task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(TerminalServiceServer::new(service))
+            .serve_with_incoming(UnixListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let conn = cterm_client::DaemonConnection::connect_unix(&sock_path, false)
+        .await
+        .expect("connect_unix failed");
+    let s1 = conn
+        .create_session(cterm_client::CreateSessionOpts {
+            shell: Some("/bin/sh".to_string()),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let s2 = conn
+        .create_session(cterm_client::CreateSessionOpts {
+            shell: Some("/bin/sh".to_string()),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Save a 2-tab window layout on disk.
+    let mut tab0 = TabUpgradeState::new(1);
+    tab0.title = "Tab One".to_string();
+    tab0.session_id = Some(s1.session_id().to_string());
+    let mut tab1 = TabUpgradeState::new(2);
+    tab1.title = "Tab Two".to_string();
+    tab1.session_id = Some(s2.session_id().to_string());
+    let mut win = WindowUpgradeState::new();
+    win.tabs = vec![tab0, tab1];
+    win.active_tab = 1;
+    let layout_path = layout_file_path_for(&sock_path);
+    save_layout_at(
+        &layout_path,
+        &DetachedLayout {
+            format_version: DetachedLayout::FORMAT_VERSION,
+            windows: vec![SavedWindowEntry {
+                window_id: "win-1".to_string(),
+                state: win,
+            }],
+        },
+    )
+    .unwrap();
+
+    // Launch 1 acquires the restore lock and claims the 2-tab window.
+    let first = begin_local_restore_at(&sock_path)
+        .await
+        .expect("first restore should claim detached window");
+    assert_eq!(first.plan.windows.len(), 1);
+    assert_eq!(first.plan.windows[0].tabs.len(), 2);
+    assert_eq!(first.plan.windows[0].active_tab, 1);
+
+    // Launch 2 starts while Launch 1 holds the lock (before streams open).
+    let sock_for_second = sock_path.clone();
+    let second_task = tokio::spawn(async move { begin_local_restore_at(&sock_for_second).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !second_task.is_finished(),
+        "second restore must wait while first holds restore lock"
+    );
+
+    // Launch 1 opens output streams and releases the lock.
+    let stream1 = s1.stream_output_after(None).await.unwrap();
+    let stream2 = s2.stream_output_after(None).await.unwrap();
+    drop(first);
+
+    // Launch 2 unblocks, sees attached_clients == 1 on both, and claims nothing.
+    let second = tokio::time::timeout(Duration::from_secs(2), second_task)
+        .await
+        .expect("second restore timed out")
+        .unwrap();
+    assert!(
+        second.is_none(),
+        "second concurrent restore must not duplicate attached sessions"
+    );
+
+    // The layout file must still exist on disk after Launch 1 attached.
+    assert!(
+        layout_path.exists(),
+        "live layout file must remain on disk to survive crashes"
+    );
+
+    // Simulate a crash (drop output streams without graceful close).
+    drop(stream1);
+    drop(stream2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Next startup must recover the exact saved 2-tab layout (active_tab == 1).
+    let after_crash = begin_local_restore_at(&sock_path)
+        .await
+        .expect("restore after crash should reclaim detached window");
+    assert_eq!(after_crash.plan.windows.len(), 1);
+    assert_eq!(after_crash.plan.windows[0].tabs.len(), 2);
+    assert_eq!(after_crash.plan.windows[0].active_tab, 1);
+    drop(after_crash);
+
+    conn.destroy_session(s1.session_id()).await.unwrap();
+    conn.destroy_session(s2.session_id()).await.unwrap();
+    server_task.abort();
+}

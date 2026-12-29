@@ -146,13 +146,26 @@ fn run_main_loop(
             .enable_all()
             .build()
         {
-            if let Some(plan) = rt.block_on(cterm_app::session_layout::plan_local_restore()) {
-                for window_state in &plan.windows {
-                    match window::create_window_from_upgrade(config, theme, window_state) {
-                        Ok(_hwnd) => restored_any = true,
+            if let Some(restore) = rt.block_on(cterm_app::session_layout::begin_local_restore()) {
+                let mut stream_readies = Vec::new();
+                for window_state in &restore.plan.windows {
+                    match window::create_window_from_upgrade_with_readies(
+                        config,
+                        theme,
+                        window_state,
+                    ) {
+                        Ok((_hwnd, readies)) => {
+                            stream_readies.extend(readies);
+                            restored_any = true;
+                        }
                         Err(e) => log::warn!("Failed to restore detached window: {e}"),
                     }
                 }
+                cterm_app::session_layout::wait_for_stream_ready(
+                    stream_readies,
+                    std::time::Duration::from_secs(2),
+                );
+                drop(restore);
             }
         }
     }

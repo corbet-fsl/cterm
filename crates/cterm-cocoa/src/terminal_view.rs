@@ -250,6 +250,7 @@ struct DaemonReaderContext {
     base_palette: cterm_core::ColorPalette,
     frontend_state: cterm_core::FrontendState,
     initial_output_seq: Option<u64>,
+    stream_ready_tx: Option<std::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -337,6 +338,9 @@ pub struct TerminalViewIvars {
     daemon_cmd_tx: RefCell<Option<tokio::sync::mpsc::UnboundedSender<DaemonCommand>>>,
     /// Socket path for the daemon this terminal is connected to (None = local default)
     daemon_socket: RefCell<Option<std::path::PathBuf>>,
+    /// Signaled once the daemon `stream_output` RPC has opened (and any legacy
+    /// attach counts have been released).
+    stream_ready_rx: RefCell<Option<std::sync::mpsc::Receiver<()>>>,
     pane_session_context: RefCell<PaneSessionContext>,
 }
 
@@ -1873,6 +1877,7 @@ impl TerminalView {
             },
             daemon_cmd_tx: RefCell::new(None),
             daemon_socket: RefCell::new(None),
+            stream_ready_rx: RefCell::new(None),
             pane_session_context: RefCell::new(PaneSessionContext::default()),
         });
 
@@ -1972,6 +1977,7 @@ impl TerminalView {
                 base_palette,
                 frontend_state,
                 initial_output_seq: Some(0),
+                stream_ready_tx: None,
             });
         });
 
@@ -2068,6 +2074,8 @@ impl TerminalView {
             appearance: theme.appearance(),
             ..Default::default()
         };
+        let (stream_ready_tx, stream_ready_rx) = std::sync::mpsc::channel();
+        *this.ivars().stream_ready_rx.borrow_mut() = Some(stream_ready_rx);
         std::thread::spawn(move || {
             Self::read_daemon_loop(DaemonReaderContext {
                 session_id: sid,
@@ -2079,6 +2087,7 @@ impl TerminalView {
                 base_palette,
                 frontend_state,
                 initial_output_seq,
+                stream_ready_tx: Some(stream_ready_tx),
             });
         });
 
@@ -2109,6 +2118,7 @@ impl TerminalView {
             base_palette,
             frontend_state,
             initial_output_seq,
+            mut stream_ready_tx,
         } = context;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2476,6 +2486,9 @@ impl TerminalView {
                                 if pending_legacy_attaches > 0 {
                                     session.release_legacy_attach(pending_legacy_attaches).await;
                                     pending_legacy_attaches = 0;
+                                }
+                                if let Some(ready_tx) = stream_ready_tx.take() {
+                                    let _ = ready_tx.send(());
                                 }
                                 use tokio_stream::StreamExt;
                                 let mut lagged = false;
@@ -2887,6 +2900,11 @@ impl TerminalView {
         if let Ok(mut current) = self.ivars().state.title.write() {
             *current = title;
         }
+    }
+
+    /// Take the one-shot receiver signaled once `stream_output` is open.
+    pub fn take_stream_ready(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.ivars().stream_ready_rx.borrow_mut().take()
     }
 
     /// Stop background view access and destroy the owning daemon session.

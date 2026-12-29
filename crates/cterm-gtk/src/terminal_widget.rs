@@ -160,6 +160,9 @@ pub struct TerminalWidget {
     source_gesture_anchor: Rc<RefCell<Option<(f64, f64)>>>,
     /// Command channel for daemon I/O — None for local PTY sessions
     daemon_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<DaemonCommand>>,
+    /// Signaled once the daemon `stream_output` RPC has opened (and any legacy
+    /// attach counts have been released), used to release the startup restore lock.
+    stream_ready_rx: RefCell<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl TerminalWidget {
@@ -172,6 +175,11 @@ impl TerminalWidget {
     #[allow(dead_code)]
     pub fn cell_dimensions(&self) -> CellDimensions {
         *self.cell_dims.borrow()
+    }
+
+    /// Take the one-shot receiver signaled once `stream_output` is open.
+    pub fn take_stream_ready(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.stream_ready_rx.borrow_mut().take()
     }
 
     /// Destroy the daemon session (kill the PTY process).
@@ -2428,6 +2436,7 @@ impl TerminalWidget {
             dnd_drag_session: Rc::new(RefCell::new(None)),
             source_gesture_anchor: Rc::new(RefCell::new(None)),
             daemon_cmd_tx: Some(cmd_tx.clone()),
+            stream_ready_rx: RefCell::new(None),
         };
 
         let daemon_socket = session.socket_path().map(|p| p.to_owned());
@@ -2453,6 +2462,7 @@ impl TerminalWidget {
             },
             false,
             Some(0),
+            None,
         );
         widget.setup_daemon_resize(cmd_tx);
 
@@ -2513,6 +2523,7 @@ impl TerminalWidget {
         let terminal = Arc::new(Mutex::new(terminal));
         let cell_dims = Rc::new(RefCell::new(cell_dims));
 
+        let (stream_ready_tx, stream_ready_rx) = std::sync::mpsc::channel();
         let widget = Self {
             search: SearchBar::new(&drawing_area, Arc::clone(&terminal), Rc::clone(&cell_dims)),
             drawing_area: drawing_area.clone(),
@@ -2540,6 +2551,7 @@ impl TerminalWidget {
             dnd_drag_session: Rc::new(RefCell::new(None)),
             source_gesture_anchor: Rc::new(RefCell::new(None)),
             daemon_cmd_tx: Some(cmd_tx.clone()),
+            stream_ready_rx: RefCell::new(Some(stream_ready_rx)),
         };
 
         let daemon_socket = recon.handle.socket_path().map(|p| p.to_owned());
@@ -2566,6 +2578,7 @@ impl TerminalWidget {
             },
             true,
             initial_output_seq,
+            Some(stream_ready_tx),
         );
         widget.setup_daemon_resize(cmd_tx);
 
@@ -2590,6 +2603,7 @@ impl TerminalWidget {
         frontend_state: cterm_core::FrontendState,
         release_snapshot_attachment: bool,
         initial_output_seq: Option<u64>,
+        mut stream_ready_tx: Option<std::sync::mpsc::Sender<()>>,
     ) {
         let drawing_area = self.drawing_area.clone();
         let prompt_owner: glib::SendWeakRef<DrawingArea> = self.drawing_area.downgrade().into();
@@ -2953,6 +2967,9 @@ impl TerminalWidget {
                                     if pending_legacy_attaches > 0 {
                                         session.release_legacy_attach(pending_legacy_attaches).await;
                                         pending_legacy_attaches = 0;
+                                    }
+                                    if let Some(ready_tx) = stream_ready_tx.take() {
+                                        let _ = ready_tx.send(());
                                     }
                                     use tokio_stream::StreamExt;
                                     let mut lagged = false;

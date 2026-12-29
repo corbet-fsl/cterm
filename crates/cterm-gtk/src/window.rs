@@ -173,6 +173,25 @@ fn remove_saved_window_layout(window: &ApplicationWindow) {
     }
 }
 
+fn prune_saved_sessions(tabs: &Rc<RefCell<Vec<TabEntry>>>) {
+    if crate::get_args().managed {
+        return;
+    }
+    let ids: Vec<String> = tabs
+        .borrow()
+        .iter()
+        .flat_map(|tab| {
+            tab.panes
+                .iter()
+                .filter_map(|(_, pane)| pane.session_id.clone())
+        })
+        .filter(|id| !id.is_empty())
+        .collect();
+    if !ids.is_empty() {
+        cterm_app::session_layout::prune_sessions_from_layout(&ids);
+    }
+}
+
 fn collect_tab_session_queries(tabs: &Rc<RefCell<Vec<TabEntry>>>) -> Vec<SessionQueryInfo> {
     tabs.borrow()
         .iter()
@@ -3724,6 +3743,19 @@ impl CtermWindow {
         );
     }
 
+    /// Collect one-shot stream-ready receivers from every pane in this window.
+    pub(crate) fn take_pane_stream_readies(&self) -> Vec<std::sync::mpsc::Receiver<()>> {
+        self.tabs
+            .borrow()
+            .iter()
+            .flat_map(|tab| {
+                tab.panes
+                    .iter()
+                    .filter_map(|(_, pane)| pane.terminal.take_stream_ready())
+            })
+            .collect()
+    }
+
     /// Restore every session and split in one upgraded tab.
     pub fn add_reconnected_pane_tab(
         &self,
@@ -5428,6 +5460,7 @@ fn close_tab_by_id(
 }
 
 fn destroy_all_pane_sessions(tabs: &Rc<RefCell<Vec<TabEntry>>>) {
+    prune_saved_sessions(tabs);
     let mut acks = Vec::new();
     for tab in tabs.borrow().iter() {
         for (_, pane) in tab.panes.iter() {

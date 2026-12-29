@@ -1741,6 +1741,7 @@ impl WindowState {
             base_palette,
             frontend_state,
             initial_output_seq,
+            None,
         );
 
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -1826,6 +1827,7 @@ impl WindowState {
         alerted: bool,
         theme: &Theme,
         background_color: Option<&str>,
+        stream_ready_tx: Option<std::sync::mpsc::Sender<()>>,
     ) -> Option<PaneEntry> {
         let session_id = pane_state.session_id.as_ref()?;
         let (cols, rows) = self.terminal_size();
@@ -1876,6 +1878,7 @@ impl WindowState {
             base_palette,
             frontend_state,
             initial_output_seq,
+            stream_ready_tx,
         );
         Some(PaneEntry {
             source_id,
@@ -5583,6 +5586,17 @@ pub fn create_window_from_upgrade(
     theme: &Theme,
     window_state: &cterm_app::upgrade::WindowUpgradeState,
 ) -> windows::core::Result<HWND> {
+    create_window_from_upgrade_with_readies(config, theme, window_state).map(|(hwnd, _)| hwnd)
+}
+
+/// Like [`create_window_from_upgrade`], also returning one-shot receivers
+/// signaled once each restored pane has opened its daemon `stream_output`.
+pub fn create_window_from_upgrade_with_readies(
+    config: &Config,
+    theme: &Theme,
+    window_state: &cterm_app::upgrade::WindowUpgradeState,
+) -> windows::core::Result<(HWND, Vec<std::sync::mpsc::Receiver<()>>)> {
+    let mut stream_readies = Vec::new();
     let class_name: Vec<u16> = WINDOW_CLASS
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -5740,6 +5754,7 @@ pub fn create_window_from_upgrade(
                         .socket_path()
                         .map(std::path::Path::to_path_buf)
                         .or_else(|| pane_state.daemon_socket.clone());
+                    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
                     if let Some(pane) = state.make_attached_pane(
                         pane_state,
                         screen,
@@ -5747,7 +5762,9 @@ pub fn create_window_from_upgrade(
                         alerted,
                         &restored_theme,
                         background_color.as_deref(),
+                        Some(ready_tx),
                     ) {
+                        stream_readies.push(ready_rx);
                         restored.push(pane);
                     }
                     // Balance `attach_session` for v0.1.0 daemons (no-op on newer daemons).
@@ -5839,7 +5856,7 @@ pub fn create_window_from_upgrade(
         }
     }
 
-    Ok(hwnd)
+    Ok((hwnd, stream_readies))
 }
 
 /// Start a background thread that connects to daemon, creates a session, and streams output.
@@ -5913,7 +5930,7 @@ fn start_daemon_create_thread(
                 },
             );
 
-            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx, Some(0), 0).await;
+            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx, Some(0), 0, None).await;
         });
     })
 }
@@ -5935,6 +5952,7 @@ fn start_daemon_attach_thread(
     base_palette: ColorPalette,
     frontend_state: cterm_core::FrontendState,
     initial_output_seq: Option<u64>,
+    stream_ready_tx: Option<std::sync::mpsc::Sender<()>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -5993,6 +6011,7 @@ fn start_daemon_attach_thread(
                 cmd_rx,
                 initial_output_seq,
                 1,
+                stream_ready_tx,
             )
             .await;
         });
@@ -6008,6 +6027,7 @@ async fn run_daemon_io_loop(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<DaemonCmd>,
     initial_output_seq: Option<u64>,
     mut pending_legacy_attaches: usize,
+    mut stream_ready_tx: Option<std::sync::mpsc::Sender<()>>,
 ) {
     // Shared cancellation for process exit and explicit frontend detach.
     let exit_notify = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -6234,6 +6254,9 @@ async fn run_daemon_io_loop(
                         if pending_legacy_attaches > 0 {
                             session.release_legacy_attach(pending_legacy_attaches).await;
                             pending_legacy_attaches = 0;
+                        }
+                        if let Some(ready_tx) = stream_ready_tx.take() {
+                            let _ = ready_tx.send(());
                         }
                         use futures::StreamExt;
                         let mut lagged = false;
@@ -7034,6 +7057,12 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         }
                         if !crate::get_args().managed {
                             cterm_app::session_layout::remove_window_layout(&state.window_id);
+                            let ids: Vec<String> = state
+                                .tabs
+                                .iter()
+                                .flat_map(|t| t.panes.values().filter_map(|p| p.session_id.clone()))
+                                .collect();
+                            cterm_app::session_layout::prune_sessions_from_layout(&ids);
                         }
                         state.destroy_sessions_on_destroy = true;
                     }

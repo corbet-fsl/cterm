@@ -324,9 +324,12 @@ define_class!(
                     .build();
 
                 if let Ok(rt) = rt {
-                    if let Some(plan) = rt.block_on(cterm_app::session_layout::plan_local_restore()) {
+                    if let Some(mut restore) =
+                        rt.block_on(cterm_app::session_layout::begin_local_restore())
+                    {
                         let mut first_restored: Option<Retained<CtermWindow>> = None;
-                        for window_state in plan.windows {
+                        let mut stream_readies = Vec::new();
+                        for window_state in std::mem::take(&mut restore.plan.windows) {
                             let mut restored_tabs = Vec::new();
                             for (source_index, tab_state) in window_state.tabs.iter().enumerate() {
                                 let Some(window) = self.restore_upgrade_tab(
@@ -338,6 +341,11 @@ define_class!(
                                 ) else {
                                     continue;
                                 };
+                                for tv in window.terminal_views() {
+                                    if let Some(rx) = tv.take_stream_ready() {
+                                        stream_readies.push(rx);
+                                    }
+                                }
                                 if window_state.width > 0 && window_state.height > 0 {
                                     let frame = NSRect::new(
                                         NSPoint::new(window_state.x as f64, window_state.y as f64),
@@ -358,7 +366,9 @@ define_class!(
                             }
                             let selected_index = restored_tabs
                                 .iter()
-                                .position(|(source_index, _)| *source_index == window_state.active_tab)
+                                .position(|(source_index, _)| {
+                                    *source_index == window_state.active_tab
+                                })
                                 .unwrap_or(0);
                             let selected_window = restored_tabs[selected_index].1.clone();
                             if restored_tabs.len() > 1 {
@@ -383,6 +393,11 @@ define_class!(
                                 first_restored = Some(selected_window);
                             }
                         }
+                        cterm_app::session_layout::wait_for_stream_ready(
+                            stream_readies,
+                            std::time::Duration::from_secs(2),
+                        );
+                        drop(restore);
                         if let Some(window) = first_restored {
                             let args = get_args();
                             if args.maximized && !window.isZoomed() {
@@ -393,7 +408,9 @@ define_class!(
                             }
                             #[allow(deprecated)]
                             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-                            log::info!("Reconnected to detached daemon sessions, skipping normal startup");
+                            log::info!(
+                                "Reconnected to detached daemon sessions, skipping normal startup"
+                            );
                             return;
                         }
                     }

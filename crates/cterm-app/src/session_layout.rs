@@ -212,6 +212,50 @@ fn unlisted_session_tab(info: &SessionInfo, tab_id: u64) -> TabUpgradeState {
     tab
 }
 
+/// Return the restore lock file path corresponding to `socket_path`.
+///
+/// Held exclusively while a starting client reconciles `DetachedLayout` and
+/// opens its `stream_output` streams, preventing concurrent launches from
+/// claiming the same `attached_clients == 0` sessions.
+pub fn restore_lock_path_for(socket_path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        socket_path.with_extension("restore.lock")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+        crate::config::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("ctermd.restore.lock")
+    }
+}
+
+/// Active startup restore holding an exclusive inter-process lock until all
+/// restored panes have opened their daemon output streams.
+pub struct LocalRestore {
+    pub plan: RestorePlan,
+    _lock: Option<std::fs::File>,
+}
+
+/// Wait for all stream-ready receivers against a single shared deadline.
+pub fn wait_for_stream_ready(
+    receivers: Vec<std::sync::mpsc::Receiver<()>>,
+    timeout: std::time::Duration,
+) {
+    if receivers.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    for rx in receivers {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = rx.recv_timeout(remaining);
+    }
+}
+
 /// Reconcile a saved [`DetachedLayout`] against the daemon's current session
 /// list.
 ///
@@ -219,32 +263,32 @@ fn unlisted_session_tab(info: &SessionInfo, tab_id: u64) -> TabUpgradeState {
 /// - `plan` contains every running session with `attached_clients == 0`,
 ///   grouped back into its saved windows, tabs, and split trees. Unlisted
 ///   running unattached sessions are appended so nothing stays hidden.
-/// - `remaining_saved` preserves saved entries for sessions that are still
-///   running and currently attached to another window/client.
+/// - `remaining_saved` preserves saved entries for all **live running**
+///   sessions (both already attached and newly claimed, deduplicated) so a
+///   subsequent crash never loses the window/tab/split layout. Only dead
+///   sessions are pruned.
 pub fn reconcile_restore(
     saved: &DetachedLayout,
     all_daemon_sessions: &[SessionInfo],
 ) -> (RestorePlan, DetachedLayout) {
     let mut claimable_order = Vec::new();
     let mut claimable: HashMap<String, &SessionInfo> = HashMap::new();
-    let mut running_attached: HashSet<&str> = HashSet::new();
+    let mut live_running: HashMap<&str, &SessionInfo> = HashMap::new();
 
     for info in all_daemon_sessions {
         if !info.running {
             continue;
         }
-        if info.attached_clients == 0 {
-            if !claimable.contains_key(&info.session_id) {
-                claimable_order.push(info.session_id.clone());
-                claimable.insert(info.session_id.clone(), info);
-            }
-        } else {
-            running_attached.insert(info.session_id.as_str());
+        live_running.insert(info.session_id.as_str(), info);
+        if info.attached_clients == 0 && !claimable.contains_key(&info.session_id) {
+            claimable_order.push(info.session_id.clone());
+            claimable.insert(info.session_id.clone(), info);
         }
     }
 
     let mut plan = RestorePlan::default();
     let mut remaining = DetachedLayout::new();
+    let mut kept_ids: HashSet<String> = HashSet::new();
     let mut next_tab_id: u64 = 1;
 
     for entry in &saved.windows {
@@ -256,9 +300,11 @@ pub fn reconcile_restore(
         for (tab_idx, tab) in entry.state.tabs.iter().enumerate() {
             next_tab_id = next_tab_id.max(tab.id.saturating_add(1));
 
-            // Keep attached panes in remaining_saved (checked before claiming).
-            if let Some(kept_tab) = filter_tab_panes(tab, |sid| {
-                if !running_attached.contains(sid) {
+            // Retain every live running pane in remaining_saved (deduplicated)
+            // so a crash after startup restore preserves window/tab/split topology.
+            if let Some(mut kept_tab) = filter_tab_panes(tab, |sid| {
+                let info = *live_running.get(sid)?;
+                if !kept_ids.insert(sid.to_string()) {
                     return None;
                 }
                 let pane = extract_tab_panes(tab)
@@ -268,8 +314,19 @@ pub fn reconcile_restore(
                             .find(|p| p.session_id.as_deref() == Some(sid))
                     })
                     .unwrap_or_else(|| PaneUpgradeState::new(Some(sid.to_string())));
-                Some(pane)
+                Some(refresh_pane_from_info(pane, info))
             }) {
+                if let Some(active_sid) = kept_tab.session_id.as_deref() {
+                    if let Some(info) = live_running.get(active_sid) {
+                        if !info.tab_color.is_empty() {
+                            kept_tab.color = Some(info.tab_color.clone());
+                        }
+                        if !info.custom_title.is_empty() {
+                            kept_tab.custom_title = Some(info.custom_title.clone());
+                            kept_tab.title = info.custom_title.clone();
+                        }
+                    }
+                }
                 if tab_idx == entry.state.active_tab {
                     keep_active = keep_tabs.len();
                 }
@@ -290,10 +347,7 @@ pub fn reconcile_restore(
             }) {
                 // Refresh live tab color/custom_title from the active pane's session.
                 if let Some(active_sid) = restored_tab.session_id.as_deref() {
-                    if let Some(info) = all_daemon_sessions
-                        .iter()
-                        .find(|s| s.session_id == active_sid)
-                    {
+                    if let Some(info) = live_running.get(active_sid) {
                         if !info.tab_color.is_empty() {
                             restored_tab.color = Some(info.tab_color.clone());
                         }
@@ -535,15 +589,42 @@ pub fn prune_sessions_from_layout(session_ids: &[String]) {
     }
 }
 
-/// Check the local daemon (without auto-starting it) and compute the windows,
-/// tabs, and split panes to restore for running unattached sessions.
-pub async fn plan_local_restore() -> Option<RestorePlan> {
-    let socket_path = cterm_client::default_socket_path();
-    let conn = cterm_client::DaemonConnection::connect_unix(&socket_path, false)
+fn acquire_restore_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(lock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+/// Acquire the inter-process restore lock for `socket_path`, inspect the
+/// daemon without auto-starting it, and compute the restore plan while keeping
+/// live layout entries on disk.
+///
+/// The returned [`LocalRestore`] holds the lock until dropped so concurrent
+/// launches wait until the first window opens its `stream_output` streams.
+pub async fn begin_local_restore_at(socket_path: &Path) -> Option<LocalRestore> {
+    let lock_path = restore_lock_path_for(socket_path);
+    let lock_file = tokio::task::spawn_blocking(move || acquire_restore_lock(&lock_path))
+        .await
+        .ok()?
+        .ok()?;
+    let conn = cterm_client::DaemonConnection::connect_unix(socket_path, false)
         .await
         .ok()?;
     let sessions = conn.list_sessions().await.ok()?;
-    let layout_path = layout_file_path_for(&socket_path);
+    let layout_path = layout_file_path_for(socket_path);
     let saved = load_layout_at(&layout_path);
     let (plan, remaining) = reconcile_restore(&saved, &sessions);
     if let Err(error) = save_layout_at(&layout_path, &remaining) {
@@ -552,7 +633,23 @@ pub async fn plan_local_restore() -> Option<RestorePlan> {
             layout_path.display()
         );
     }
-    (!plan.is_empty()).then_some(plan)
+    (!plan.is_empty()).then_some(LocalRestore {
+        plan,
+        _lock: Some(lock_file),
+    })
+}
+
+/// Check the local daemon (without auto-starting it), holding the inter-process
+/// restore lock until the caller drops the returned [`LocalRestore`].
+pub async fn begin_local_restore() -> Option<LocalRestore> {
+    let socket_path = cterm_client::default_socket_path();
+    begin_local_restore_at(&socket_path).await
+}
+
+/// Check the local daemon (without auto-starting it) and compute the windows,
+/// tabs, and split panes to restore for running unattached sessions.
+pub async fn plan_local_restore() -> Option<RestorePlan> {
+    begin_local_restore().await.map(|restore| restore.plan)
 }
 
 #[cfg(test)]
@@ -633,7 +730,11 @@ mod tests {
         ];
 
         let (plan, remaining) = reconcile_restore(&saved, &daemon);
-        assert!(remaining.windows.is_empty());
+        // Live sessions remain persisted on disk so a subsequent crash does not
+        // lose the window/tab/split topology.
+        assert_eq!(remaining.windows.len(), 1);
+        assert_eq!(remaining.windows[0].state.tabs.len(), 2);
+        assert_eq!(remaining.windows[0].state.active_tab, 1);
         assert_eq!(plan.windows.len(), 1);
         let restored = &plan.windows[0];
         assert_eq!(restored.active_tab, 1);
@@ -679,7 +780,15 @@ mod tests {
         ];
 
         let (plan, remaining) = reconcile_restore(&saved, &daemon);
-        assert!(remaining.windows.is_empty());
+        // Only the dead pane is pruned; the surviving live pane stays on disk.
+        assert_eq!(remaining.windows.len(), 1);
+        assert_eq!(remaining.windows[0].state.tabs[0].panes.len(), 1);
+        assert_eq!(
+            remaining.windows[0].state.tabs[0].panes[0]
+                .session_id
+                .as_deref(),
+            Some("alive")
+        );
         assert_eq!(plan.windows.len(), 1);
         let restored_tab = &plan.windows[0].tabs[0];
         assert_eq!(restored_tab.panes.len(), 1);
@@ -744,11 +853,16 @@ mod tests {
         let (plan, remaining) = reconcile_restore(&saved, &daemon);
         assert_eq!(plan.windows.len(), 1);
         assert_eq!(plan.windows[0].tabs[0].session_id.as_deref(), Some("free"));
-        assert_eq!(remaining.windows.len(), 1);
+        assert_eq!(remaining.windows.len(), 2);
         assert_eq!(remaining.windows[0].window_id, "w-busy");
         assert_eq!(
             remaining.windows[0].state.tabs[0].session_id.as_deref(),
             Some("busy")
+        );
+        assert_eq!(remaining.windows[1].window_id, "w-free");
+        assert_eq!(
+            remaining.windows[1].state.tabs[0].session_id.as_deref(),
+            Some("free")
         );
     }
 
