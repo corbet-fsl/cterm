@@ -182,12 +182,24 @@ impl TerminalWidget {
         }
     }
 
-    /// Detach from the daemon session WITHOUT killing the remote PTY.
-    /// Called when the user disconnects from a remote — the session stays
-    /// alive on the server and can be reattached later.
+    /// Detach from the daemon session WITHOUT killing the PTY.
+    /// Called when a window closes with `on_window_close = "keep"` or when
+    /// disconnecting from a remote.
     pub fn detach_session(&self) {
         if let Some(ref tx) = self.daemon_cmd_tx {
-            let _ = tx.send(DaemonCommand::Detach);
+            let _ = tx.send(DaemonCommand::Detach(None));
+        }
+    }
+
+    /// Detach from the daemon session and wait up to `timeout` for the output
+    /// stream to close on the daemon side before returning.
+    pub fn detach_session_and_wait(&self, timeout: std::time::Duration) {
+        let Some(ref tx) = self.daemon_cmd_tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if tx.send(DaemonCommand::Detach(Some(ack_tx))).is_ok() {
+            let _ = ack_rx.recv_timeout(timeout);
         }
     }
 
@@ -2609,17 +2621,9 @@ impl TerminalWidget {
                     }
                 };
 
-                // `from_daemon_with_screen` arrived with one attachment used
-                // only to fetch the initial snapshot. The reader attachment is
-                // now live, so balance that temporary count without dropping
-                // the stream we are about to use.
-                if release_snapshot_attachment {
-                    if let Err(error) = session.detach().await {
-                        log::warn!(
-                            "Failed to release snapshot attachment for {session_id}: {error}"
-                        );
-                    }
-                }
+                // `attach_session` no longer increments `attached_clients`, so
+                // there is no temporary snapshot attachment to release here.
+                let _ = release_snapshot_attachment;
 
                 if let Err(error) = session.set_base_palette(&base_palette).await {
                     log::warn!("Failed to synchronize frontend palette with daemon: {error}");
@@ -2628,8 +2632,18 @@ impl TerminalWidget {
                     log::warn!("Failed to synchronize frontend state with daemon: {error}");
                 }
 
+                // Notify used to cancel the output stream when process exits or
+                // the client detaches/destroys the session.
+                let exit_notify = Arc::new(tokio::sync::Notify::new());
+                let detached_by_client = Arc::new(AtomicBool::new(false));
+                let detach_ack: Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+
                 // Spawn command handler — drains write/resize/destroy commands and forwards to daemon
                 let cmd_session = session.clone();
+                let exit_notify_cmd = Arc::clone(&exit_notify);
+                let detached_by_cmd = Arc::clone(&detached_by_client);
+                let detach_ack_cmd = Arc::clone(&detach_ack);
                 tokio::spawn(async move {
                     let mut cmd_rx = cmd_rx;
 
@@ -2716,16 +2730,20 @@ impl TerminalWidget {
                             }
                             DaemonCommand::Destroy => {
                                 log::info!("Destroying daemon session");
+                                detached_by_cmd.store(true, Ordering::Release);
                                 if let Err(e) = cmd_session.destroy().await {
                                     log::error!("Failed to destroy daemon session: {}", e);
                                 }
+                                exit_notify_cmd.notify_one();
                                 break;
                             }
-                            DaemonCommand::Detach => {
+                            DaemonCommand::Detach(ack) => {
                                 log::info!("Detaching from daemon session");
-                                if let Err(e) = cmd_session.detach().await {
-                                    log::error!("Failed to detach from daemon session: {}", e);
+                                if let Ok(mut slot) = detach_ack_cmd.lock() {
+                                    *slot = ack;
                                 }
+                                detached_by_cmd.store(true, Ordering::Release);
+                                exit_notify_cmd.notify_one();
                                 break;
                             }
                             DaemonCommand::SetTitle(title) => {
@@ -2765,9 +2783,6 @@ impl TerminalWidget {
                         }
                     }
                 });
-
-                // Notify used to cancel the output stream when process exits
-                let exit_notify = Arc::new(tokio::sync::Notify::new());
 
                 // Subscribe to event stream (process exit, etc.)
                 let tx_events = tx.clone();
@@ -2978,7 +2993,16 @@ impl TerminalWidget {
                 {
                     event_task.abort();
                 }
-                let _ = tx.send(PtyMessage::Exited);
+                drop(session);
+                drop(conn);
+                if let Ok(mut slot) = detach_ack.lock() {
+                    if let Some(ack) = slot.take() {
+                        let _ = ack.send(());
+                    }
+                }
+                if !detached_by_client.load(Ordering::Acquire) {
+                    let _ = tx.send(PtyMessage::Exited);
+                }
             });
         });
 
@@ -3675,10 +3699,9 @@ enum DaemonCommand {
     },
     /// Kill the remote PTY and shut down the I/O loop.
     Destroy,
-    /// Tell the daemon to detach (keeping the remote PTY alive) and shut down
-    /// the I/O loop. Used by the right-click "Disconnect" path so a closed tab
-    /// does not terminate the underlying remote session.
-    Detach,
+    /// Tell the daemon to detach (keeping the PTY alive) and shut down the
+    /// I/O loop. Optionally acknowledges once the stream has been dropped.
+    Detach(Option<std::sync::mpsc::Sender<()>>),
     SetTitle(String),
     SetTabColor(String),
     SetTemplateName(String),

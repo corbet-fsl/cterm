@@ -61,6 +61,133 @@ fn owned_sessions() -> &'static std::sync::Mutex<std::collections::HashSet<Strin
     OWNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+thread_local! {
+    static WINDOW_LAYOUT_IDS: RefCell<std::collections::HashMap<usize, String>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn register_window_layout_id(window: &ApplicationWindow, window_id: &str) {
+    let key = window.as_ptr() as usize;
+    WINDOW_LAYOUT_IDS.with(|map| {
+        map.borrow_mut().insert(key, window_id.to_string());
+    });
+}
+
+fn get_window_layout_id(window: &ApplicationWindow) -> Option<String> {
+    let key = window.as_ptr() as usize;
+    WINDOW_LAYOUT_IDS.with(|map| map.borrow().get(&key).cloned())
+}
+
+fn unregister_window_layout_id(window: &ApplicationWindow) {
+    let key = window.as_ptr() as usize;
+    WINDOW_LAYOUT_IDS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+}
+
+fn collect_window_upgrade_state(
+    window: &ApplicationWindow,
+    notebook: &Notebook,
+    tabs: &Rc<RefCell<Vec<TabEntry>>>,
+) -> cterm_app::upgrade::WindowUpgradeState {
+    let mut tabs_borrowed = tabs.borrow_mut();
+    let mut window_state = cterm_app::upgrade::WindowUpgradeState::new();
+    window_state.width = window.width();
+    window_state.height = window.height();
+    window_state.maximized = window.is_maximized();
+    window_state.fullscreen = window.is_fullscreen();
+
+    for tab in tabs_borrowed.iter_mut() {
+        tab.panes.flush_divider_ratios();
+        let mut tab_state = cterm_app::upgrade::TabUpgradeState::new(tab.id);
+        tab_state.title = tab.title.clone();
+        if tab.title_locked {
+            tab_state.custom_title = Some(tab.title.clone());
+        }
+        tab_state.color = tab.color.clone();
+        tab_state.session_id = tab.session_id.clone();
+
+        #[cfg(unix)]
+        {
+            let term = tab.terminal.terminal().lock();
+            tab_state.cwd = term
+                .foreground_cwd()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+
+        tab_state.pane_layout = Some(tab.panes.layout().clone());
+        tab_state.panes = tab
+            .panes
+            .pane_ids()
+            .into_iter()
+            .map(|pane_id| {
+                let pane = tab
+                    .panes
+                    .get(pane_id)
+                    .expect("pane resources mirror the pane layout");
+                let mut pane_state =
+                    cterm_app::upgrade::PaneUpgradeState::new(pane.session_id.clone());
+                pane_state.title = pane.title.clone();
+                pane_state.title_locked = pane.title_locked;
+                pane_state.template_name = pane.template_name.clone();
+                #[cfg(unix)]
+                {
+                    pane_state.cwd = pane.terminal.foreground_cwd();
+                }
+                pane_state.keep_open = pane.keep_open;
+                pane_state.daemon_socket = pane.daemon_socket.clone();
+                pane_state.remote_name = pane.remote_name.clone();
+                pane_state.launch_context = pane.launch_context.clone();
+                pane_state
+            })
+            .collect();
+
+        window_state.tabs.push(tab_state);
+    }
+
+    window_state.active_tab = notebook.current_page().unwrap_or(0) as usize;
+    window_state
+}
+
+fn save_window_layout_snapshot(
+    window: &ApplicationWindow,
+    notebook: &Notebook,
+    tabs: &Rc<RefCell<Vec<TabEntry>>>,
+) {
+    if crate::get_args().managed || tabs.borrow().is_empty() {
+        return;
+    }
+    let Some(window_id) = get_window_layout_id(window) else {
+        return;
+    };
+    let state = collect_window_upgrade_state(window, notebook, tabs);
+    cterm_app::session_layout::upsert_window_layout(&window_id, state);
+}
+
+fn remove_saved_window_layout(window: &ApplicationWindow) {
+    if crate::get_args().managed {
+        return;
+    }
+    if let Some(window_id) = get_window_layout_id(window) {
+        cterm_app::session_layout::remove_window_layout(&window_id);
+    }
+}
+
+fn collect_tab_session_queries(tabs: &Rc<RefCell<Vec<TabEntry>>>) -> Vec<SessionQueryInfo> {
+    tabs.borrow()
+        .iter()
+        .flat_map(|tab| {
+            tab.panes.iter().filter_map(|(_, pane)| {
+                let sid = pane.session_id.clone()?;
+                if sid.is_empty() {
+                    return None;
+                }
+                Some((sid, pane.daemon_socket.clone(), pane.title.clone()))
+            })
+        })
+        .collect()
+}
+
 /// Record that this process owns (created/attached) the given session id.
 fn mark_owned_session(session_id: &str) {
     if let Ok(mut set) = owned_sessions().lock() {
@@ -1080,6 +1207,12 @@ impl CtermWindow {
         // Keep tabs in sync with other clients via the daemon event stream
         cterm_window.setup_daemon_event_listener();
 
+        let window_id = uuid::Uuid::new_v4().to_string();
+        register_window_layout_id(&cterm_window.window, &window_id);
+        cterm_window.window.connect_destroy(|win| {
+            unregister_window_layout_id(win);
+        });
+
         cterm_window
     }
 
@@ -1192,6 +1325,12 @@ impl CtermWindow {
         cterm_window.setup_close_request_handler();
         cterm_window.setup_visibility_handler();
         cterm_window.setup_daemon_event_listener();
+
+        let window_id = uuid::Uuid::new_v4().to_string();
+        register_window_layout_id(&cterm_window.window, &window_id);
+        cterm_window.window.connect_destroy(|win| {
+            unregister_window_layout_id(win);
+        });
 
         cterm_window
     }
@@ -1416,7 +1555,14 @@ impl CtermWindow {
             let window_clone = window.clone();
             let action = gio::SimpleAction::new("quit", None);
             action.connect_activate(move |_, _| {
-                window_clone.close();
+                if let Some(app) = window_clone.application() {
+                    let windows = app.windows();
+                    for win in windows {
+                        win.close();
+                    }
+                } else {
+                    window_clone.close();
+                }
             });
             window.add_action(&action);
         }
@@ -1429,6 +1575,37 @@ impl CtermWindow {
             let action = gio::SimpleAction::new("close-window", None);
             action.connect_activate(move |_, _| {
                 window_clone.close();
+            });
+            window.add_action(&action);
+        }
+
+        {
+            let window_clone = window.clone();
+            let tabs_clone = Rc::clone(&tabs);
+            let action = gio::SimpleAction::new("close-window-and-end-shells", None);
+            action.connect_activate(move |_, _| {
+                let tab_infos = collect_tab_session_queries(&tabs_clone);
+                if tab_infos.is_empty() {
+                    remove_saved_window_layout(&window_clone);
+                    window_clone.destroy();
+                    return;
+                }
+                #[cfg(unix)]
+                {
+                    let win_to_destroy = window_clone.clone();
+                    let tabs_to_destroy = Rc::clone(&tabs_clone);
+                    confirm_running_sessions(&window_clone, tab_infos, move || {
+                        remove_saved_window_layout(&win_to_destroy);
+                        destroy_all_pane_sessions(&tabs_to_destroy);
+                        win_to_destroy.destroy();
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    remove_saved_window_layout(&window_clone);
+                    destroy_all_pane_sessions(&tabs_clone);
+                    window_clone.destroy();
+                }
             });
             window.add_action(&action);
         }
@@ -1854,6 +2031,7 @@ impl CtermWindow {
                 let tabs_clone = Rc::clone(&tabs);
                 let notebook_clone = notebook.clone();
                 let tab_bar_clone = tab_bar.clone();
+                let window_for_save = window_clone.clone();
                 dialogs::show_set_color_dialog(&window_clone, move |color| {
                     if let Some(page_idx) = notebook_clone.current_page() {
                         let mut tabs = tabs_clone.borrow_mut();
@@ -1863,6 +2041,8 @@ impl CtermWindow {
                                 .set_tab_color_on_daemon(color.as_deref().unwrap_or(""));
                             tab.color = color;
                         }
+                        drop(tabs);
+                        save_window_layout_snapshot(&window_for_save, &notebook_clone, &tabs_clone);
                     }
                 });
             });
@@ -2276,75 +2456,11 @@ impl CtermWindow {
                 if let Some(binary_path) = param.and_then(|p| p.get::<String>()) {
                     log::info!("Executing seamless upgrade with binary: {}", binary_path);
 
-                    // Collect upgrade state from current window
-                    let mut tabs_borrowed = tabs.borrow_mut();
-
                     // Build upgrade state
                     let mut upgrade_state = cterm_app::upgrade::UpgradeState::new();
-
-                    // Collect window state
-                    let mut window_state = cterm_app::upgrade::WindowUpgradeState::new();
-                    window_state.width = window_clone.width();
-                    window_state.height = window_clone.height();
-                    window_state.maximized = window_clone.is_maximized();
-                    window_state.fullscreen = window_clone.is_fullscreen();
-
-                    for tab in tabs_borrowed.iter_mut() {
-                        tab.panes.flush_divider_ratios();
-                        let mut tab_state = cterm_app::upgrade::TabUpgradeState::new(tab.id);
-                        tab_state.title = tab.title.clone();
-                        if tab.title_locked {
-                            tab_state.custom_title = Some(tab.title.clone());
-                        }
-                        tab_state.color = tab.color.clone();
-                        tab_state.session_id = tab.session_id.clone();
-
-                        // Get working directory from terminal
-                        #[cfg(unix)]
-                        {
-                            let term = tab.terminal.terminal().lock();
-                            tab_state.cwd = term
-                                .foreground_cwd()
-                                .map(|p| p.to_string_lossy().into_owned());
-                        }
-
-                        tab_state.pane_layout = Some(tab.panes.layout().clone());
-                        tab_state.panes = tab
-                            .panes
-                            .pane_ids()
-                            .into_iter()
-                            .map(|pane_id| {
-                                let pane = tab
-                                    .panes
-                                    .get(pane_id)
-                                    .expect("pane resources mirror the pane layout");
-                                let mut pane_state = cterm_app::upgrade::PaneUpgradeState::new(
-                                    pane.session_id.clone(),
-                                );
-                                pane_state.title = pane.title.clone();
-                                pane_state.title_locked = pane.title_locked;
-                                pane_state.template_name = pane.template_name.clone();
-                                #[cfg(unix)]
-                                {
-                                    pane_state.cwd = pane.terminal.foreground_cwd();
-                                }
-                                pane_state.keep_open = pane.keep_open;
-                                pane_state.daemon_socket = pane.daemon_socket.clone();
-                                pane_state.remote_name = pane.remote_name.clone();
-                                pane_state.launch_context = pane.launch_context.clone();
-                                pane_state
-                            })
-                            .collect();
-
-                        window_state.tabs.push(tab_state);
-                    }
-
-                    // Set active tab
-                    window_state.active_tab = notebook_upgrade.current_page().unwrap_or(0) as usize;
-
+                    let window_state =
+                        collect_window_upgrade_state(&window_clone, &notebook_upgrade, &tabs);
                     upgrade_state.windows.push(window_state);
-
-                    drop(tabs_borrowed);
 
                     log::info!(
                         "Collected upgrade state: {} windows, {} tabs",
@@ -3510,37 +3626,41 @@ impl CtermWindow {
         }
     }
 
-    /// Set up close request handler to confirm when closing with running processes
+    /// Set up close request handler respecting `on_window_close` (keep vs end)
+    /// and `confirm_close_with_running`.
     #[cfg(unix)]
     fn setup_close_request_handler(&self) {
         let tabs = Rc::clone(&self.tabs);
         let config = Rc::clone(&self.config);
         let window = self.window.clone();
+        let notebook = self.notebook.clone();
 
         self.window.connect_close_request(move |win| {
+            if tabs.borrow().is_empty() {
+                remove_saved_window_layout(win);
+                return glib::Propagation::Proceed;
+            }
+
+            let close_behavior = cterm_app::effective_window_close_behavior(
+                config.borrow().general.on_window_close,
+                crate::get_args().managed,
+            );
+            if close_behavior == cterm_app::WindowCloseBehavior::Keep {
+                save_window_layout_snapshot(win, &notebook, &tabs);
+                detach_all_pane_sessions(&tabs);
+                return glib::Propagation::Proceed;
+            }
+
             let confirm_close = config.borrow().general.confirm_close_with_running;
             if !confirm_close {
+                remove_saved_window_layout(win);
                 destroy_all_pane_sessions(&tabs);
                 return glib::Propagation::Proceed;
             }
 
-            // Collect session info for daemon queries
-            let tab_infos: Vec<(String, Option<std::path::PathBuf>, String)> = {
-                let tabs = tabs.borrow();
-                tabs.iter()
-                    .flat_map(|tab| {
-                        tab.panes.iter().filter_map(|(_, pane)| {
-                            let sid = pane.session_id.clone()?;
-                            if sid.is_empty() {
-                                return None;
-                            }
-                            Some((sid, pane.daemon_socket.clone(), pane.title.clone()))
-                        })
-                    })
-                    .collect()
-            };
-
+            let tab_infos = collect_tab_session_queries(&tabs);
             if tab_infos.is_empty() {
+                remove_saved_window_layout(win);
                 destroy_all_pane_sessions(&tabs);
                 return glib::Propagation::Proceed;
             }
@@ -3548,6 +3668,7 @@ impl CtermWindow {
             let window_to_destroy = window.clone();
             let tabs_to_destroy = Rc::clone(&tabs);
             confirm_running_sessions(win, tab_infos, move || {
+                remove_saved_window_layout(&window_to_destroy);
                 destroy_all_pane_sessions(&tabs_to_destroy);
                 window_to_destroy.destroy();
             });
@@ -3559,7 +3680,27 @@ impl CtermWindow {
     /// Set up close request handler (non-Unix fallback - no process detection)
     #[cfg(not(unix))]
     fn setup_close_request_handler(&self) {
-        // No process detection on non-Unix platforms
+        let tabs = Rc::clone(&self.tabs);
+        let config = Rc::clone(&self.config);
+        let notebook = self.notebook.clone();
+        self.window.connect_close_request(move |win| {
+            if tabs.borrow().is_empty() {
+                remove_saved_window_layout(win);
+                return glib::Propagation::Proceed;
+            }
+            let close_behavior = cterm_app::effective_window_close_behavior(
+                config.borrow().general.on_window_close,
+                crate::get_args().managed,
+            );
+            if close_behavior == cterm_app::WindowCloseBehavior::Keep {
+                save_window_layout_snapshot(win, &notebook, &tabs);
+                detach_all_pane_sessions(&tabs);
+            } else {
+                remove_saved_window_layout(win);
+                destroy_all_pane_sessions(&tabs);
+            }
+            glib::Propagation::Proceed
+        });
     }
 
     /// Create a new tab
@@ -3592,6 +3733,7 @@ impl CtermWindow {
         tab_color: Option<String>,
     ) {
         let sid = recon.handle.session_id().to_string();
+        mark_owned_session(&sid);
         let daemon_socket = recon.handle.socket_path().map(|p| p.to_owned());
         // Prefer custom_title (user-set), then daemon title, then fallback
         let (title, title_locked) = if !recon.custom_title.is_empty() {
@@ -3695,6 +3837,9 @@ impl CtermWindow {
             .zip(reconnected)
             .map(|((pane_id, pane_state), recon)| {
                 let session_id = Some(recon.handle.session_id().to_string());
+                if let Some(ref sid) = session_id {
+                    mark_owned_session(sid);
+                }
                 let daemon_socket = recon
                     .handle
                     .socket_path()
@@ -3814,6 +3959,7 @@ impl CtermWindow {
         self.tab_bar.update_visibility();
         self.notebook.set_current_page(Some(page_num));
         self.tab_bar.set_active(tab_id);
+        save_window_layout_snapshot(&self.window, &self.notebook, &self.tabs);
         let terminal = self
             .tabs
             .borrow()
@@ -3831,14 +3977,21 @@ impl CtermWindow {
         let window = self.window.clone();
         let tab_bar = self.tab_bar.clone();
         let has_bell = Rc::clone(&self.has_bell);
+        let notebook_for_save = self.notebook.clone();
         self.notebook.connect_switch_page(move |_, _, page_num| {
-            let tabs = tabs.borrow();
-            if let Some(tab) = tabs.get(page_num as usize) {
-                window.set_title(Some(&tab.title));
-                tab_bar.set_active(tab.id);
-                tab_bar.clear_bell(tab.id);
-                tab.terminal.clear_alert();
-                *has_bell.borrow_mut() = false;
+            let title = {
+                let tabs = tabs.borrow();
+                tabs.get(page_num as usize).map(|tab| {
+                    tab_bar.set_active(tab.id);
+                    tab_bar.clear_bell(tab.id);
+                    tab.terminal.clear_alert();
+                    *has_bell.borrow_mut() = false;
+                    tab.title.clone()
+                })
+            };
+            if let Some(title) = title {
+                window.set_title(Some(&title));
+                save_window_layout_snapshot(&window, &notebook_for_save, &tabs);
             }
         });
     }
@@ -3862,6 +4015,7 @@ fn show_rename_tab_dialog(
     let tabs_clone = Rc::clone(tabs);
     let tab_bar_clone = tab_bar.clone();
     let window_clone = window.clone();
+    let window_for_save = window_clone.clone();
     dialogs::show_set_title_dialog(window, &current_title, move |new_title| {
         let mut tabs = tabs_clone.borrow_mut();
         if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -3876,6 +4030,20 @@ fn show_rename_tab_dialog(
             window_clone.set_title(Some(&new_title));
             // Persist custom title to daemon
             tab.terminal.set_custom_title(&new_title);
+        }
+        drop(tabs);
+        if let Some(main_box) = window_for_save
+            .child()
+            .and_then(|c| c.downcast::<GtkBox>().ok())
+        {
+            let mut child = main_box.first_child();
+            while let Some(widget) = child {
+                if let Ok(nb) = widget.clone().downcast::<Notebook>() {
+                    save_window_layout_snapshot(&window_for_save, &nb, &tabs_clone);
+                    break;
+                }
+                child = widget.next_sibling();
+            }
         }
     });
 }
@@ -3955,7 +4123,7 @@ fn setup_tab_callbacks(
                 &window_exit,
                 tab_id,
                 pane_id,
-                false,
+                true,
             );
         }
     });
@@ -4170,6 +4338,12 @@ fn finalize_new_tab(
     tab_bar.update_visibility();
     notebook.set_current_page(Some(page_num));
     tab_bar.set_active(tab_id);
+    if let Some(win) = notebook
+        .root()
+        .and_then(|root| root.downcast::<ApplicationWindow>().ok())
+    {
+        save_window_layout_snapshot(&win, notebook, tabs);
+    }
 
     terminal.widget().grab_focus();
 }
@@ -4518,6 +4692,7 @@ fn spawn_daemon_pane(context: &PaneActionContext, direction: SplitDirection) {
                     pane_id,
                     false,
                 );
+                save_window_layout_snapshot(&context.window, &context.notebook, &context.tabs);
                 terminal.widget().grab_focus();
             }
             Err(error) => log::error!("Failed to create pane session: {error}"),
@@ -5052,6 +5227,12 @@ fn spawn_daemon_event_listener(
 
         match ui_event {
             DaemonUiEvent::Created(info) => {
+                // Only remote (SSH-tunneled) daemon listeners mirror newly
+                // created sessions from other clients. Local windows must not
+                // steal or duplicate each other's shells.
+                if tag_socket.is_none() {
+                    continue;
+                }
                 // Skip sessions we created ourselves, and any we already show.
                 let already = is_owned_session(&info.session_id)
                     || tabs.borrow().iter().any(|t| {
@@ -5326,6 +5507,21 @@ fn destroy_all_pane_sessions(tabs: &Rc<RefCell<Vec<TabEntry>>>) {
     for tab in tabs.borrow().iter() {
         for (_, pane) in tab.panes.iter() {
             pane.terminal.destroy_session();
+            if let Some(ref sid) = pane.session_id {
+                forget_owned_session(sid);
+            }
+        }
+    }
+}
+
+fn detach_all_pane_sessions(tabs: &Rc<RefCell<Vec<TabEntry>>>) {
+    let timeout = std::time::Duration::from_millis(250);
+    for tab in tabs.borrow().iter() {
+        for (_, pane) in tab.panes.iter() {
+            pane.terminal.detach_session_and_wait(timeout);
+            if let Some(ref sid) = pane.session_id {
+                forget_owned_session(sid);
+            }
         }
     }
 }
@@ -5364,10 +5560,14 @@ fn close_pane_by_id(
         };
         if destroy_session {
             pane.terminal.destroy_session();
+            if let Some(ref sid) = pane.session_id {
+                forget_owned_session(sid);
+            }
         }
         tab.sync_active_pane(true);
         Rc::clone(&tab.terminal)
     };
+    save_window_layout_snapshot(window, notebook, tabs);
     terminal_to_focus.widget().grab_focus();
 }
 
@@ -5396,11 +5596,13 @@ fn remove_tab_from_ui(
     tab_bar.update_visibility();
 
     if tabs.borrow().is_empty() {
+        remove_saved_window_layout(window);
         window.close();
         return;
     }
 
     sync_tab_bar_active(tab_bar, tabs, notebook);
+    save_window_layout_snapshot(window, notebook, tabs);
 
     focus_current_terminal(notebook, tabs);
 }

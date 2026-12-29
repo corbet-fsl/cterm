@@ -80,71 +80,66 @@ pub fn build_ui(app: &Application) {
 
     // An explicit launch always creates the requested child. Reconnecting here
     // would silently ignore --execute, --directory, and --env.
-    let reconnected = if args.requests_fresh_session() {
-        None
-    } else {
+    if !args.requests_fresh_session() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
 
-        rt.ok().and_then(|rt| {
-            let check = rt.block_on(cterm_app::daemon_reconnect::check_daemon_sessions());
-            if let cterm_app::daemon_reconnect::ReconnectCheck::Available(sessions) = check {
-                let running_count = sessions.iter().filter(|s| s.running).count();
-                if running_count > 0 {
-                    log::info!(
-                        "Found {} running daemon sessions, reconnecting...",
-                        running_count
-                    );
-                    rt.block_on(cterm_app::daemon_reconnect::reconnect_all_sessions())
-                        .ok()
-                        .filter(|r| !r.is_empty())
-                } else {
-                    None
+        if let Ok(rt) = rt {
+            if let Some(plan) = rt.block_on(cterm_app::session_layout::plan_local_restore()) {
+                let mut restored_any = false;
+                for (window_idx, window_state) in plan.windows.into_iter().enumerate() {
+                    if let Some(window) = crate::upgrade_receiver::restore_window_from_state(
+                        app,
+                        &rt,
+                        &config,
+                        &theme,
+                        &notices,
+                        window_state,
+                        window_idx,
+                    ) {
+                        if !restored_any {
+                            if args.maximized {
+                                window.window.maximize();
+                            }
+                            if args.fullscreen {
+                                window.window.fullscreen();
+                            }
+                        }
+                        window.present();
+                        if !restored_any {
+                            window.start_wayland_pane_ci_driver();
+                        }
+                        restored_any = true;
+                    }
                 }
-            } else {
-                None
+                if restored_any {
+                    log::info!("Reconnected to detached daemon sessions, skipping normal startup");
+                    return;
+                }
             }
-        })
-    };
-
-    if let Some(reconnected) = reconnected {
-        // Create window without initial tab, then add reconnected sessions as tabs
-        let window = CtermWindow::new_empty(app, &config, &theme);
-        for recon in reconnected {
-            window.add_reconnected_tab(recon, None);
         }
-        log::info!("Reconnected to daemon sessions, skipping normal startup");
-        window.show_config_notices(&notices);
-        if args.maximized {
-            window.window.maximize();
-        }
-        if args.fullscreen {
-            window.window.fullscreen();
-        }
-        window.present();
-        window.start_wayland_pane_ci_driver();
-    } else {
-        // Normal startup - create the main window with a fresh session
-        let opts = args.initial_session_options(&config, 80, 24);
-        let window = CtermWindow::new_with_initial_session(
-            app,
-            &config,
-            &theme,
-            opts,
-            args.initial_title(&config),
-            args.title.is_some(),
-        );
-        window.show_config_notices(&notices);
-        if args.maximized {
-            window.window.maximize();
-        }
-        if args.fullscreen {
-            window.window.fullscreen();
-        }
-        window.present();
-        window.start_wayland_pane_ci_driver();
     }
+
+    // Normal startup - create the main window with a fresh session
+    let opts = args.initial_session_options(&config, 80, 24);
+    let window = CtermWindow::new_with_initial_session(
+        app,
+        &config,
+        &theme,
+        opts,
+        args.initial_title(&config),
+        args.title.is_some(),
+    );
+    window.show_config_notices(&notices);
+    if args.maximized {
+        window.window.maximize();
+    }
+    if args.fullscreen {
+        window.window.fullscreen();
+    }
+    window.present();
+    window.start_wayland_pane_ci_driver();
 }
 
 /// Format an Rgb color as a CSS rgb() value

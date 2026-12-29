@@ -814,6 +814,7 @@ dependencies = [
  "parking_lot",
  "tokio",
  "tokio-stream",
+ "uuid",
 ]
 
 [[package]]

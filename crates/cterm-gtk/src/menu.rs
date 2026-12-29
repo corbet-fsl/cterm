@@ -47,7 +47,7 @@ pub fn create_menu_model_with_options(
 
         // Session submenu (daemon)
         let session_menu = gio::Menu::new();
-        session_menu.append(Some("Attach to Session..."), Some("win.attach-session"));
+        session_menu.append(Some("Running Shells..."), Some("win.attach-session"));
         session_menu.append(Some("SSH Remote..."), Some("win.ssh-connect"));
         session_menu.append(Some("Manage Remotes..."), Some("win.manage-remotes"));
         file_menu.append_submenu(Some("Sessions"), &session_menu);
@@ -60,7 +60,16 @@ pub fn create_menu_model_with_options(
         Some("<Ctrl><Shift>w"),
     ));
     file_menu.append(Some("Close Other Tabs"), Some("win.close-other-tabs"));
-    file_menu.append_item(&menu_item("Quit", "win.quit", Some("<Ctrl><Shift>q")));
+    file_menu.append_item(&menu_item(
+        "Close Window",
+        "win.close-window",
+        Some("<Ctrl><Shift>q"),
+    ));
+    file_menu.append(
+        Some("Close Window and End Its Shells"),
+        Some("win.close-window-and-end-shells"),
+    );
+    file_menu.append(Some("Quit"), Some("win.quit"));
     menu.append_submenu(Some("File"), &file_menu);
 
     // Edit menu

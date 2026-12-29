@@ -12,6 +12,7 @@ use gtk4::{
 
 use cterm_app::config::{
     config_dir, Config, CursorStyleConfig, NewTabPosition, TabBarPosition, TabBarVisibility,
+    WindowCloseBehavior,
 };
 use cterm_app::{git_sync, PullResult};
 
@@ -263,6 +264,7 @@ pub fn show_about_dialog(parent: &impl IsA<Window>) {
 struct PreferencesWidgets {
     // General
     scrollback_spin: SpinButton,
+    window_close_combo: ComboBoxText,
     confirm_switch: Switch,
     copy_select_switch: Switch,
     debug_menu_switch: Switch,
@@ -416,6 +418,10 @@ impl PreferencesWidgets {
 
         // General
         config.general.scrollback_lines = self.scrollback_spin.value() as usize;
+        config.general.on_window_close = match self.window_close_combo.active_id().as_deref() {
+            Some("end") => WindowCloseBehavior::End,
+            _ => WindowCloseBehavior::Keep,
+        };
         config.general.confirm_close_with_running = self.confirm_switch.is_active();
         config.general.copy_on_select = self.copy_select_switch.is_active();
         config.general.show_debug_menu = self.debug_menu_switch.is_active();
@@ -516,8 +522,14 @@ pub fn show_preferences_dialog(
     content.append(&notebook);
 
     // General tab
-    let (general_page, scrollback_spin, confirm_switch, copy_select_switch, debug_menu_switch) =
-        create_general_preferences(config);
+    let (
+        general_page,
+        scrollback_spin,
+        window_close_combo,
+        confirm_switch,
+        copy_select_switch,
+        debug_menu_switch,
+    ) = create_general_preferences(config);
     notebook.append_page(&general_page, Some(&Label::new(Some("General"))));
 
     // Appearance tab
@@ -563,6 +575,7 @@ pub fn show_preferences_dialog(
 
     let widgets = Rc::new(PreferencesWidgets {
         scrollback_spin,
+        window_close_combo,
         confirm_switch,
         copy_select_switch,
         debug_menu_switch,
@@ -658,7 +671,9 @@ pub fn show_preferences_dialog(
     dialog.present();
 }
 
-fn create_general_preferences(config: &Config) -> (GtkBox, SpinButton, Switch, Switch, Switch) {
+fn create_general_preferences(
+    config: &Config,
+) -> (GtkBox, SpinButton, ComboBoxText, Switch, Switch, Switch) {
     let page = GtkBox::new(Orientation::Vertical, 12);
     page.set_margin_top(12);
     page.set_margin_bottom(12);
@@ -678,40 +693,55 @@ fn create_general_preferences(config: &Config) -> (GtkBox, SpinButton, Switch, S
     scrollback_spin.set_value(config.general.scrollback_lines as f64);
     grid.attach(&scrollback_spin, 1, 0, 1, 1);
 
+    // Window close behavior
+    let window_close_label = Label::new(Some("When closing a window:"));
+    window_close_label.set_halign(Align::End);
+    grid.attach(&window_close_label, 0, 1, 1, 1);
+
+    let window_close_combo = ComboBoxText::new();
+    window_close_combo.append(Some("keep"), "Keep shells running");
+    window_close_combo.append(Some("end"), "End shells");
+    window_close_combo.set_active_id(Some(match config.general.on_window_close {
+        WindowCloseBehavior::Keep => "keep",
+        WindowCloseBehavior::End => "end",
+    }));
+    grid.attach(&window_close_combo, 1, 1, 1, 1);
+
     // Confirm close
     let confirm_label = Label::new(Some("Confirm close with running processes:"));
     confirm_label.set_halign(Align::End);
-    grid.attach(&confirm_label, 0, 1, 1, 1);
+    grid.attach(&confirm_label, 0, 2, 1, 1);
 
     let confirm_switch = Switch::new();
     confirm_switch.set_active(config.general.confirm_close_with_running);
     confirm_switch.set_halign(Align::Start);
-    grid.attach(&confirm_switch, 1, 1, 1, 1);
+    grid.attach(&confirm_switch, 1, 2, 1, 1);
 
     // Copy on select
     let copy_select_label = Label::new(Some("Copy on select:"));
     copy_select_label.set_halign(Align::End);
-    grid.attach(&copy_select_label, 0, 2, 1, 1);
+    grid.attach(&copy_select_label, 0, 3, 1, 1);
 
     let copy_select_switch = Switch::new();
     copy_select_switch.set_active(config.general.copy_on_select);
     copy_select_switch.set_halign(Align::Start);
-    grid.attach(&copy_select_switch, 1, 2, 1, 1);
+    grid.attach(&copy_select_switch, 1, 3, 1, 1);
 
     // Show debug menu
     let debug_menu_label = Label::new(Some("Show debug menu:"));
     debug_menu_label.set_halign(Align::End);
-    grid.attach(&debug_menu_label, 0, 3, 1, 1);
+    grid.attach(&debug_menu_label, 0, 4, 1, 1);
 
     let debug_menu_switch = Switch::new();
     debug_menu_switch.set_active(config.general.show_debug_menu);
     debug_menu_switch.set_halign(Align::Start);
-    grid.attach(&debug_menu_switch, 1, 3, 1, 1);
+    grid.attach(&debug_menu_switch, 1, 4, 1, 1);
 
     page.append(&grid);
     (
         page,
         scrollback_spin,
+        window_close_combo,
         confirm_switch,
         copy_select_switch,
         debug_menu_switch,

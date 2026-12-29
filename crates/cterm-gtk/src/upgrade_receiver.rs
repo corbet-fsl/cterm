@@ -88,6 +88,153 @@ fn pane_restore_state(tab: &TabUpgradeState) -> Option<(PaneLayout, Vec<PaneUpgr
     Some((PaneLayout::new(), vec![pane]))
 }
 
+/// Reconstruct a single window from a saved [`WindowUpgradeState`] by
+/// reattaching to every referenced daemon session (preserving tabs, splits,
+/// titles, colors, and geometry). Returns `None` if no tab could be restored.
+pub(crate) fn restore_window_from_state(
+    app: &gtk4::Application,
+    rt: &tokio::runtime::Runtime,
+    config: &cterm_app::config::Config,
+    theme: &cterm_ui::theme::Theme,
+    notices: &[crate::notification_bar::ConfigNotice],
+    window_state: cterm_app::upgrade::WindowUpgradeState,
+    window_idx: usize,
+) -> Option<crate::window::CtermWindow> {
+    let remote_manager = cterm_client::RemoteManager::new();
+    log::info!(
+        "Window {}: {}x{}, {} tab(s)",
+        window_idx,
+        window_state.width,
+        window_state.height,
+        window_state.tabs.len(),
+    );
+
+    let mut restored_tabs = Vec::new();
+    for (tab_index, mut tab_state) in window_state.tabs.iter().cloned().enumerate() {
+        let Some((layout, pane_states)) = pane_restore_state(&tab_state) else {
+            log::warn!("Tab '{}' has no session IDs, skipping", tab_state.title);
+            continue;
+        };
+        let mut reconnected = Vec::with_capacity(pane_states.len());
+        let mut failed = false;
+        for pane in &pane_states {
+            let Some(session_id) = pane.session_id.as_deref() else {
+                log::warn!("A pane in tab '{}' has no session ID", tab_state.title);
+                failed = true;
+                break;
+            };
+            let configured_remote = match pane.remote_name.as_deref() {
+                Some(name) => match config.find_remote(name) {
+                    Some(remote) => Some((
+                        name.to_string(),
+                        remote.host.clone(),
+                        remote.ssh_compression,
+                    )),
+                    None => {
+                        log::error!(
+                            "Cannot restore remote pane session {session_id}: remote '{name}' is no longer configured"
+                        );
+                        failed = true;
+                        break;
+                    }
+                },
+                None => None,
+            };
+            let manager = remote_manager.clone();
+            let result = rt.block_on(async {
+                let connection = if let Some((name, host, compress)) = configured_remote {
+                    manager.get_or_connect(&name, &host, compress).await?
+                } else if let Some(path) = pane.daemon_socket.as_ref() {
+                    cterm_client::DaemonConnection::connect_unix(path, false).await?
+                } else {
+                    cterm_client::DaemonConnection::connect_local().await?
+                };
+                connection.attach_session(session_id, 80, 24).await
+            });
+            match result {
+                Ok((handle, screen)) => {
+                    log::info!("Reconnected to pane session {session_id}");
+                    reconnected.push(cterm_app::daemon_reconnect::ReconnectedSession {
+                        handle,
+                        title: pane.title.clone(),
+                        custom_title: if pane.title_locked {
+                            pane.title.clone()
+                        } else {
+                            String::new()
+                        },
+                        tab_color: tab_state.color.clone().unwrap_or_default(),
+                        template_name: pane.template_name.clone().unwrap_or_default(),
+                        screen,
+                    });
+                }
+                Err(error) => {
+                    log::error!("Failed to reconnect pane session {session_id}: {error}");
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || reconnected.len() != pane_states.len() {
+            log::warn!(
+                "Skipping tab '{}' because its complete pane tree could not be restored",
+                tab_state.title
+            );
+            continue;
+        }
+        tab_state.pane_layout = Some(layout.clone());
+        tab_state.panes = pane_states;
+        restored_tabs.push((tab_index, tab_state, layout, reconnected));
+    }
+
+    if restored_tabs.is_empty() {
+        log::warn!("No sessions restored for window {}, skipping", window_idx);
+        return None;
+    }
+
+    let window = crate::window::CtermWindow::new_empty_with_remote_manager(
+        app,
+        config,
+        theme,
+        remote_manager,
+    );
+
+    if window_state.width > 0 && window_state.height > 0 {
+        window
+            .window
+            .set_default_size(window_state.width, window_state.height);
+    }
+
+    let mut restored_active_tab = 0_u32;
+    let mut added_tabs = 0_u32;
+    for (original_index, tab_state, layout, sessions) in restored_tabs {
+        if window.add_reconnected_pane_tab(tab_state, layout, sessions) {
+            if original_index == window_state.active_tab {
+                restored_active_tab = added_tabs;
+            }
+            added_tabs += 1;
+        }
+    }
+    if added_tabs == 0 {
+        log::warn!("No pane tabs could be built for window {window_idx}");
+        window.window.close();
+        return None;
+    }
+
+    if restored_active_tab > 0 {
+        window.notebook.set_current_page(Some(restored_active_tab));
+    }
+
+    if window_state.maximized {
+        window.window.maximize();
+    }
+    if window_state.fullscreen {
+        window.window.fullscreen();
+    }
+
+    window.show_config_notices(notices);
+    Some(window)
+}
+
 /// Reconstruct windows by reconnecting to daemon sessions
 fn reconstruct_windows(app: &gtk4::Application, state: UpgradeState) {
     log::info!(
@@ -105,7 +252,6 @@ fn reconstruct_windows(app: &gtk4::Application, state: UpgradeState) {
         Ok(rt) => rt,
         Err(e) => {
             log::error!("Failed to create tokio runtime: {}", e);
-            // Fall back to creating a fresh window
             crate::app::build_ui(app);
             return;
         }
@@ -114,148 +260,19 @@ fn reconstruct_windows(app: &gtk4::Application, state: UpgradeState) {
     let mut any_restored = false;
 
     for (window_idx, window_state) in state.windows.into_iter().enumerate() {
-        // Each restored window owns its remote tunnels, matching newly-created
-        // windows. Disconnecting a remote in one window must not tear down the
-        // transport used by panes that belong to another window.
-        let remote_manager = cterm_client::RemoteManager::new();
-        log::info!(
-            "Window {}: {}x{}, {} tab(s)",
-            window_idx,
-            window_state.width,
-            window_state.height,
-            window_state.tabs.len(),
-        );
-
-        let mut restored_tabs = Vec::new();
-        for (tab_index, mut tab_state) in window_state.tabs.iter().cloned().enumerate() {
-            let Some((layout, pane_states)) = pane_restore_state(&tab_state) else {
-                log::warn!("Tab '{}' has no session IDs, skipping", tab_state.title);
-                continue;
-            };
-            let mut reconnected = Vec::with_capacity(pane_states.len());
-            let mut failed = false;
-            for pane in &pane_states {
-                let Some(session_id) = pane.session_id.as_deref() else {
-                    log::warn!("A pane in tab '{}' has no session ID", tab_state.title);
-                    failed = true;
-                    break;
-                };
-                let configured_remote = match pane.remote_name.as_deref() {
-                    Some(name) => match config.find_remote(name) {
-                        Some(remote) => Some((
-                            name.to_string(),
-                            remote.host.clone(),
-                            remote.ssh_compression,
-                        )),
-                        None => {
-                            log::error!(
-                                "Cannot restore remote pane session {session_id}: remote '{name}' is no longer configured"
-                            );
-                            failed = true;
-                            break;
-                        }
-                    },
-                    None => None,
-                };
-                let manager = remote_manager.clone();
-                let result = rt.block_on(async {
-                    let connection = if let Some((name, host, compress)) = configured_remote {
-                        manager.get_or_connect(&name, &host, compress).await?
-                    } else if let Some(path) = pane.daemon_socket.as_ref() {
-                        cterm_client::DaemonConnection::connect_unix(path, false).await?
-                    } else {
-                        cterm_client::DaemonConnection::connect_local().await?
-                    };
-                    connection.attach_session(session_id, 80, 24).await
-                });
-                match result {
-                    Ok((handle, screen)) => {
-                        log::info!("Reconnected to pane session {session_id}");
-                        reconnected.push(cterm_app::daemon_reconnect::ReconnectedSession {
-                            handle,
-                            title: pane.title.clone(),
-                            custom_title: if pane.title_locked {
-                                pane.title.clone()
-                            } else {
-                                String::new()
-                            },
-                            tab_color: tab_state.color.clone().unwrap_or_default(),
-                            template_name: pane.template_name.clone().unwrap_or_default(),
-                            screen,
-                        });
-                    }
-                    Err(error) => {
-                        log::error!("Failed to reconnect pane session {session_id}: {error}");
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-            if failed || reconnected.len() != pane_states.len() {
-                log::warn!(
-                    "Skipping tab '{}' because its complete pane tree could not be restored",
-                    tab_state.title
-                );
-                continue;
-            }
-            tab_state.pane_layout = Some(layout.clone());
-            tab_state.panes = pane_states;
-            restored_tabs.push((tab_index, tab_state, layout, reconnected));
-        }
-
-        if restored_tabs.is_empty() {
-            log::warn!("No sessions restored for window {}, skipping", window_idx);
-            continue;
-        }
-
-        // Create a window and add reconnected tabs
-        let window = crate::window::CtermWindow::new_empty_with_remote_manager(
+        if let Some(window) = restore_window_from_state(
             app,
+            &rt,
             &config,
             &theme,
-            remote_manager.clone(),
-        );
-
-        // Restore window size before presenting
-        if window_state.width > 0 && window_state.height > 0 {
-            window
-                .window
-                .set_default_size(window_state.width, window_state.height);
+            &notices,
+            window_state,
+            window_idx,
+        ) {
+            window.present();
+            any_restored = true;
+            log::info!("Window {} restored successfully", window_idx);
         }
-
-        let mut restored_active_tab = 0_u32;
-        let mut added_tabs = 0_u32;
-        for (original_index, tab_state, layout, sessions) in restored_tabs {
-            if window.add_reconnected_pane_tab(tab_state, layout, sessions) {
-                if original_index == window_state.active_tab {
-                    restored_active_tab = added_tabs;
-                }
-                added_tabs += 1;
-            }
-        }
-        if added_tabs == 0 {
-            log::warn!("No pane tabs could be built for window {window_idx}");
-            window.window.close();
-            continue;
-        }
-
-        // Restore active tab
-        if restored_active_tab > 0 {
-            window.notebook.set_current_page(Some(restored_active_tab));
-        }
-
-        // Restore window geometry
-        if window_state.maximized {
-            window.window.maximize();
-        }
-        if window_state.fullscreen {
-            window.window.fullscreen();
-        }
-
-        window.show_config_notices(&notices);
-        window.present();
-        any_restored = true;
-        log::info!("Window {} restored successfully", window_idx);
     }
 
     if !any_restored {

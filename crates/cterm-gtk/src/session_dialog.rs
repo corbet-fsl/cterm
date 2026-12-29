@@ -11,31 +11,64 @@ use gtk4::{
 };
 
 /// Information about a daemon session for display
+#[derive(Clone)]
 pub struct SessionEntry {
     pub session_id: String,
     pub title: String,
+    pub custom_title: String,
     pub cols: u32,
     pub rows: u32,
+    pub child_pid: i32,
+    pub attached_clients: u32,
     pub running: bool,
+    pub has_foreground_process: bool,
+    pub foreground_process_name: String,
 }
 
-/// Show the session picker dialog
+impl SessionEntry {
+    fn status_text(&self) -> &'static str {
+        if !self.running {
+            "Exited"
+        } else if self.attached_clients > 0 {
+            "Running · Attached"
+        } else {
+            "Running · Detached"
+        }
+    }
+
+    fn display_title(&self) -> String {
+        let base = if !self.custom_title.is_empty() {
+            self.custom_title.as_str()
+        } else if !self.title.is_empty() {
+            self.title.as_str()
+        } else {
+            "Untitled"
+        };
+        if self.has_foreground_process && !self.foreground_process_name.is_empty() {
+            format!("{base} ({})", self.foreground_process_name)
+        } else {
+            base.to_string()
+        }
+    }
+}
+
+/// Show the running shells dialog
 ///
-/// Connects to the local daemon, lists available sessions, and lets the user
-/// pick one to attach to. The callback receives the session ID.
+/// Connects to the local daemon (without auto-starting it), lists available
+/// sessions with an End button per row, and lets the user attach to a shell.
 pub fn show_session_picker<F>(parent: &impl IsA<Window>, callback: F)
 where
     F: Fn(String) + 'static,
 {
     let dialog = Dialog::builder()
-        .title("Attach to Session")
+        .title("Running Shells")
         .transient_for(parent)
         .modal(true)
-        .default_width(500)
-        .default_height(350)
+        .default_width(580)
+        .default_height(380)
         .build();
 
-    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Close", ResponseType::Cancel);
     dialog.add_button("Attach", ResponseType::Ok);
 
     let content = dialog.content_area();
@@ -45,7 +78,9 @@ where
     content.set_margin_start(12);
     content.set_margin_end(12);
 
-    let info_label = Label::new(Some("Select a daemon session to attach to:"));
+    let info_label = Label::new(Some(
+        "Running daemon shells — attach to open in a tab, or end a shell:",
+    ));
     info_label.set_halign(Align::Start);
     content.append(&info_label);
 
@@ -72,22 +107,19 @@ where
 
     // Store session data
     let sessions_data: Rc<RefCell<Vec<SessionEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let parent_window = dialog.clone().upcast::<Window>();
 
     // Load sessions initially
-    {
-        let list_box = list_box.clone();
-        let sessions_data = Rc::clone(&sessions_data);
-        let status_label = status_label.clone();
-        load_sessions(&list_box, &sessions_data, &status_label);
-    }
+    load_sessions(&list_box, &sessions_data, &status_label, &parent_window);
 
     // Refresh button handler
     {
         let list_box = list_box.clone();
         let sessions_data = Rc::clone(&sessions_data);
         let status_label = status_label.clone();
+        let parent_window = parent_window.clone();
         refresh_btn.connect_clicked(move |_| {
-            load_sessions(&list_box, &sessions_data, &status_label);
+            load_sessions(&list_box, &sessions_data, &status_label, &parent_window);
         });
     }
 
@@ -109,24 +141,25 @@ where
     dialog.present();
 }
 
-/// Load sessions from the daemon in a background thread
+/// Load sessions from the daemon in a background thread (never auto-starts it).
 fn load_sessions(
     list_box: &ListBox,
     sessions_data: &Rc<RefCell<Vec<SessionEntry>>>,
     status_label: &Label,
+    parent: &Window,
 ) {
     // Clear existing entries
     while let Some(child) = list_box.first_child() {
         list_box.remove(&child);
     }
     sessions_data.borrow_mut().clear();
-    status_label.set_text("Connecting to daemon...");
+    status_label.set_text("Checking running shells...");
 
     let list_box = list_box.clone();
     let sessions_data = Rc::clone(sessions_data);
     let status_label = status_label.clone();
+    let parent = parent.clone();
 
-    // Spawn background thread to query daemon
     let (tx, rx) = std::sync::mpsc::channel::<SessionResult>();
 
     std::thread::spawn(move || {
@@ -136,16 +169,23 @@ fn load_sessions(
 
         let result = match rt {
             Ok(rt) => rt.block_on(async {
-                let conn = cterm_client::DaemonConnection::connect_local().await?;
+                let socket_path = cterm_client::default_socket_path();
+                let conn =
+                    cterm_client::DaemonConnection::connect_unix(&socket_path, false).await?;
                 let sessions = conn.list_sessions().await?;
                 let entries: Vec<SessionEntry> = sessions
                     .into_iter()
                     .map(|s| SessionEntry {
                         session_id: s.session_id,
                         title: s.title,
+                        custom_title: s.custom_title,
                         cols: s.cols,
                         rows: s.rows,
+                        child_pid: s.child_pid,
+                        attached_clients: s.attached_clients,
                         running: s.running,
+                        has_foreground_process: s.has_foreground_process,
+                        foreground_process_name: s.foreground_process_name,
                     })
                     .collect();
                 Ok(entries)
@@ -162,24 +202,27 @@ fn load_sessions(
                 match result {
                     Ok(entries) => {
                         if entries.is_empty() {
-                            status_label.set_text(
-                                "No sessions available. The daemon is running but has no active sessions.",
-                            );
+                            status_label.set_text("No running shells.");
                         } else {
-                            status_label.set_text(&format!("{} session(s) found", entries.len()));
+                            status_label.set_text(&format!("{} shell(s) found", entries.len()));
                             for entry in &entries {
-                                let row = create_session_row(entry);
+                                let row = create_session_row(
+                                    entry,
+                                    &list_box,
+                                    &sessions_data,
+                                    &status_label,
+                                    &parent,
+                                );
                                 list_box.append(&row);
                             }
-                            // Select first row
                             if let Some(first_row) = list_box.row_at_index(0) {
                                 list_box.select_row(Some(&first_row));
                             }
                         }
                         *sessions_data.borrow_mut() = entries;
                     }
-                    Err(e) => {
-                        status_label.set_text(&format!("Failed to connect: {}", e));
+                    Err(_) => {
+                        status_label.set_text("No running shells (daemon is not running).");
                     }
                 }
                 glib::ControlFlow::Break
@@ -192,8 +235,65 @@ fn load_sessions(
 
 type SessionResult = std::result::Result<Vec<SessionEntry>, cterm_client::ClientError>;
 
-/// Create a list row for a session entry
-fn create_session_row(session: &SessionEntry) -> ListBoxRow {
+/// Destroy a session in the background, prune it from saved layout, and reload.
+fn end_session_and_refresh(
+    session_id: String,
+    list_box: &ListBox,
+    sessions_data: &Rc<RefCell<Vec<SessionEntry>>>,
+    status_label: &Label,
+    parent: &Window,
+) {
+    status_label.set_text("Ending shell...");
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), cterm_client::ClientError>>();
+    let sid_bg = session_id.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let result = match rt {
+            Ok(rt) => rt.block_on(async {
+                let socket_path = cterm_client::default_socket_path();
+                let conn =
+                    cterm_client::DaemonConnection::connect_unix(&socket_path, false).await?;
+                conn.destroy_session(&sid_bg).await?;
+                Ok(())
+            }),
+            Err(e) => Err(cterm_client::ClientError::Connection(e.to_string())),
+        };
+        if result.is_ok() {
+            cterm_app::session_layout::prune_sessions_from_layout(&[session_id]);
+        }
+        let _ = tx.send(result);
+    });
+
+    let list_box = list_box.clone();
+    let sessions_data = Rc::clone(sessions_data);
+    let status_label = status_label.clone();
+    let parent = parent.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                load_sessions(&list_box, &sessions_data, &status_label, &parent);
+                glib::ControlFlow::Break
+            }
+            Ok(Err(e)) => {
+                status_label.set_text(&format!("Failed to end shell: {e}"));
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        }
+    });
+}
+
+/// Create a list row for a session entry with an End button.
+fn create_session_row(
+    session: &SessionEntry,
+    list_box: &ListBox,
+    sessions_data: &Rc<RefCell<Vec<SessionEntry>>>,
+    status_label: &Label,
+    parent: &Window,
+) -> ListBoxRow {
     let row = ListBoxRow::new();
 
     let hbox = GtkBox::new(Orientation::Horizontal, 12);
@@ -202,34 +302,26 @@ fn create_session_row(session: &SessionEntry) -> ListBoxRow {
     hbox.set_margin_start(8);
     hbox.set_margin_end(8);
 
-    // Status indicator
-    let status = if session.running { "Running" } else { "Exited" };
-    let status_label = Label::new(Some(status));
-    if session.running {
-        status_label.add_css_class("success");
-    } else {
-        status_label.add_css_class("dim-label");
-    }
-    hbox.append(&status_label);
-
     // Title and details
     let details_box = GtkBox::new(Orientation::Vertical, 2);
     details_box.set_hexpand(true);
 
-    let title = if session.title.is_empty() {
-        "Untitled"
-    } else {
-        &session.title
-    };
-    let title_label = Label::new(Some(title));
+    let title_label = Label::new(Some(&session.display_title()));
     title_label.set_halign(Align::Start);
     title_label.add_css_class("heading");
     details_box.append(&title_label);
 
+    let pid_text = if session.child_pid > 0 {
+        format!("pid {}", session.child_pid)
+    } else {
+        "pid -".to_string()
+    };
     let info = format!(
-        "{}x{} - {}",
+        "{} · {}x{} · {} · {}",
+        session.status_text(),
         session.cols,
         session.rows,
+        pid_text,
         &session.session_id[..8.min(session.session_id.len())]
     );
     let info_label = Label::new(Some(&info));
@@ -238,6 +330,57 @@ fn create_session_row(session: &SessionEntry) -> ListBoxRow {
     details_box.append(&info_label);
 
     hbox.append(&details_box);
+
+    let end_btn = Button::with_label("End");
+    end_btn.set_valign(Align::Center);
+    end_btn.add_css_class("destructive-action");
+    let sid = session.session_id.clone();
+    let title = session.display_title();
+    let has_fg = session.has_foreground_process;
+    let fg_name = session.foreground_process_name.clone();
+    let list_box_c = list_box.clone();
+    let sessions_data_c = Rc::clone(sessions_data);
+    let status_label_c = status_label.clone();
+    let parent_c = parent.clone();
+    end_btn.connect_clicked(move |_| {
+        if has_fg {
+            let sid = sid.clone();
+            let list_box = list_box_c.clone();
+            let sessions_data = Rc::clone(&sessions_data_c);
+            let status_label = status_label_c.clone();
+            let parent = parent_c.clone();
+            let proc_name = if fg_name.is_empty() {
+                "a process".to_string()
+            } else {
+                fg_name.clone()
+            };
+            crate::dialogs::show_close_confirmation_dialog(
+                &parent_c,
+                vec![(title.clone(), proc_name)],
+                move |confirmed| {
+                    if confirmed {
+                        end_session_and_refresh(
+                            sid.clone(),
+                            &list_box,
+                            &sessions_data,
+                            &status_label,
+                            &parent,
+                        );
+                    }
+                },
+            );
+        } else {
+            end_session_and_refresh(
+                sid.clone(),
+                &list_box_c,
+                &sessions_data_c,
+                &status_label_c,
+                &parent_c,
+            );
+        }
+    });
+    hbox.append(&end_btn);
+
     row.set_child(Some(&hbox));
     row
 }
