@@ -1536,3 +1536,344 @@ async fn test_attached_clients_tracks_active_streams_only() {
         "daemon should have exited after destroying the last session"
     );
 }
+
+/// Minimal wrapper reproducing v0.1.0 (`148369d`) `AttachSession` /
+/// `DetachSession` attachment-counting semantics on top of the current service.
+struct LegacyV010TerminalService {
+    inner: cterm_headless::service::TerminalServiceImpl,
+    sessions: std::sync::Arc<cterm_headless::session::SessionManager>,
+}
+
+#[tonic::async_trait]
+impl cterm_headless::proto::terminal_service_server::TerminalService for LegacyV010TerminalService {
+    async fn create_session(
+        &self,
+        req: tonic::Request<CreateSessionRequest>,
+    ) -> Result<tonic::Response<CreateSessionResponse>, tonic::Status> {
+        self.inner.create_session(req).await
+    }
+    async fn list_sessions(
+        &self,
+        req: tonic::Request<ListSessionsRequest>,
+    ) -> Result<tonic::Response<ListSessionsResponse>, tonic::Status> {
+        self.inner.list_sessions(req).await
+    }
+    async fn get_session(
+        &self,
+        req: tonic::Request<GetSessionRequest>,
+    ) -> Result<tonic::Response<GetSessionResponse>, tonic::Status> {
+        self.inner.get_session(req).await
+    }
+    async fn destroy_session(
+        &self,
+        req: tonic::Request<DestroySessionRequest>,
+    ) -> Result<tonic::Response<DestroySessionResponse>, tonic::Status> {
+        self.inner.destroy_session(req).await
+    }
+    async fn set_session_title(
+        &self,
+        req: tonic::Request<SetSessionTitleRequest>,
+    ) -> Result<tonic::Response<SetSessionTitleResponse>, tonic::Status> {
+        self.inner.set_session_title(req).await
+    }
+    async fn pre_authorize_transfer(
+        &self,
+        req: tonic::Request<PreAuthorizeTransferRequest>,
+    ) -> Result<tonic::Response<PreAuthorizeTransferResponse>, tonic::Status> {
+        self.inner.pre_authorize_transfer(req).await
+    }
+    async fn list_transfer_pre_authorizations(
+        &self,
+        req: tonic::Request<ListTransferPreAuthorizationsRequest>,
+    ) -> Result<tonic::Response<ListTransferPreAuthorizationsResponse>, tonic::Status> {
+        self.inner.list_transfer_pre_authorizations(req).await
+    }
+    async fn revoke_transfer_pre_authorization(
+        &self,
+        req: tonic::Request<RevokeTransferPreAuthorizationRequest>,
+    ) -> Result<tonic::Response<RevokeTransferPreAuthorizationResponse>, tonic::Status> {
+        self.inner.revoke_transfer_pre_authorization(req).await
+    }
+    async fn set_session_metadata(
+        &self,
+        req: tonic::Request<SetSessionMetadataRequest>,
+    ) -> Result<tonic::Response<SetSessionMetadataResponse>, tonic::Status> {
+        self.inner.set_session_metadata(req).await
+    }
+    async fn set_session_palette(
+        &self,
+        req: tonic::Request<SetSessionPaletteRequest>,
+    ) -> Result<tonic::Response<SetSessionPaletteResponse>, tonic::Status> {
+        self.inner.set_session_palette(req).await
+    }
+    async fn set_session_frontend_state(
+        &self,
+        req: tonic::Request<SetSessionFrontendStateRequest>,
+    ) -> Result<tonic::Response<SetSessionFrontendStateResponse>, tonic::Status> {
+        self.inner.set_session_frontend_state(req).await
+    }
+    async fn write_input(
+        &self,
+        req: tonic::Request<WriteInputRequest>,
+    ) -> Result<tonic::Response<WriteInputResponse>, tonic::Status> {
+        self.inner.write_input(req).await
+    }
+    async fn stream_input(
+        &self,
+        req: tonic::Request<tonic::Streaming<WriteInputRequest>>,
+    ) -> Result<tonic::Response<StreamInputResponse>, tonic::Status> {
+        self.inner.stream_input(req).await
+    }
+    async fn send_key(
+        &self,
+        req: tonic::Request<SendKeyRequest>,
+    ) -> Result<tonic::Response<SendKeyResponse>, tonic::Status> {
+        self.inner.send_key(req).await
+    }
+    type StreamOutputStream =
+        <cterm_headless::service::TerminalServiceImpl as cterm_headless::proto::terminal_service_server::TerminalService>::StreamOutputStream;
+    async fn stream_output(
+        &self,
+        req: tonic::Request<StreamOutputRequest>,
+    ) -> Result<tonic::Response<Self::StreamOutputStream>, tonic::Status> {
+        self.inner.stream_output(req).await
+    }
+    async fn get_screen(
+        &self,
+        req: tonic::Request<GetScreenRequest>,
+    ) -> Result<tonic::Response<GetScreenResponse>, tonic::Status> {
+        self.inner.get_screen(req).await
+    }
+    async fn get_cell(
+        &self,
+        req: tonic::Request<GetCellRequest>,
+    ) -> Result<tonic::Response<GetCellResponse>, tonic::Status> {
+        self.inner.get_cell(req).await
+    }
+    async fn get_cursor(
+        &self,
+        req: tonic::Request<GetCursorRequest>,
+    ) -> Result<tonic::Response<GetCursorResponse>, tonic::Status> {
+        self.inner.get_cursor(req).await
+    }
+    async fn get_screen_text(
+        &self,
+        req: tonic::Request<GetScreenTextRequest>,
+    ) -> Result<tonic::Response<GetScreenTextResponse>, tonic::Status> {
+        self.inner.get_screen_text(req).await
+    }
+    async fn resize(
+        &self,
+        req: tonic::Request<ResizeRequest>,
+    ) -> Result<tonic::Response<ResizeResponse>, tonic::Status> {
+        self.inner.resize(req).await
+    }
+    async fn send_signal(
+        &self,
+        req: tonic::Request<SendSignalRequest>,
+    ) -> Result<tonic::Response<SendSignalResponse>, tonic::Status> {
+        self.inner.send_signal(req).await
+    }
+    async fn clear_alert(
+        &self,
+        req: tonic::Request<ClearAlertRequest>,
+    ) -> Result<tonic::Response<ClearAlertResponse>, tonic::Status> {
+        self.inner.clear_alert(req).await
+    }
+    type StreamEventsStream =
+        <cterm_headless::service::TerminalServiceImpl as cterm_headless::proto::terminal_service_server::TerminalService>::StreamEventsStream;
+    async fn stream_events(
+        &self,
+        req: tonic::Request<StreamEventsRequest>,
+    ) -> Result<tonic::Response<Self::StreamEventsStream>, tonic::Status> {
+        self.inner.stream_events(req).await
+    }
+    type StreamDaemonEventsStream =
+        <cterm_headless::service::TerminalServiceImpl as cterm_headless::proto::terminal_service_server::TerminalService>::StreamDaemonEventsStream;
+    async fn stream_daemon_events(
+        &self,
+        req: tonic::Request<StreamDaemonEventsRequest>,
+    ) -> Result<tonic::Response<Self::StreamDaemonEventsStream>, tonic::Status> {
+        self.inner.stream_daemon_events(req).await
+    }
+    async fn respond_prompt(
+        &self,
+        req: tonic::Request<RespondPromptRequest>,
+    ) -> Result<tonic::Response<RespondPromptResponse>, tonic::Status> {
+        self.inner.respond_prompt(req).await
+    }
+    async fn respond_tty_file_transfer_approval(
+        &self,
+        req: tonic::Request<RespondTtyFileTransferApprovalRequest>,
+    ) -> Result<tonic::Response<RespondTtyFileTransferApprovalResponse>, tonic::Status> {
+        self.inner.respond_tty_file_transfer_approval(req).await
+    }
+    async fn handshake(
+        &self,
+        req: tonic::Request<HandshakeRequest>,
+    ) -> Result<tonic::Response<HandshakeResponse>, tonic::Status> {
+        self.inner.handshake(req).await
+    }
+    async fn attach_session(
+        &self,
+        req: tonic::Request<AttachSessionRequest>,
+    ) -> Result<tonic::Response<AttachSessionResponse>, tonic::Status> {
+        let sid = req.get_ref().session_id.clone();
+        if let Ok(session) = self.sessions.get_session(&sid) {
+            session.attach();
+        }
+        self.inner.attach_session(req).await
+    }
+    async fn detach_session(
+        &self,
+        req: tonic::Request<DetachSessionRequest>,
+    ) -> Result<tonic::Response<DetachSessionResponse>, tonic::Status> {
+        let sid = req.get_ref().session_id.clone();
+        if let Ok(session) = self.sessions.get_session(&sid) {
+            session.detach();
+        }
+        self.inner.detach_session(req).await
+    }
+    type StreamScreenUpdatesStream =
+        <cterm_headless::service::TerminalServiceImpl as cterm_headless::proto::terminal_service_server::TerminalService>::StreamScreenUpdatesStream;
+    async fn stream_screen_updates(
+        &self,
+        req: tonic::Request<StreamScreenUpdatesRequest>,
+    ) -> Result<tonic::Response<Self::StreamScreenUpdatesStream>, tonic::Status> {
+        self.inner.stream_screen_updates(req).await
+    }
+    async fn get_daemon_info(
+        &self,
+        req: tonic::Request<GetDaemonInfoRequest>,
+    ) -> Result<tonic::Response<GetDaemonInfoResponse>, tonic::Status> {
+        self.inner.get_daemon_info(req).await
+    }
+    async fn shutdown(
+        &self,
+        req: tonic::Request<ShutdownRequest>,
+    ) -> Result<tonic::Response<ShutdownResponse>, tonic::Status> {
+        self.inner.shutdown(req).await
+    }
+    async fn relaunch_daemon(
+        &self,
+        req: tonic::Request<RelaunchDaemonRequest>,
+    ) -> Result<tonic::Response<RelaunchDaemonResponse>, tonic::Status> {
+        self.inner.relaunch_daemon(req).await
+    }
+}
+
+async fn run_frontend_attach_cycle(addr: &str) {
+    let conn = cterm_client::DaemonConnection::connect_tcp(addr)
+        .await
+        .expect("connect_tcp failed");
+    let created = conn
+        .create_session(cterm_client::CreateSessionOpts {
+            shell: Some(if cfg!(windows) {
+                "cmd.exe".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }),
+            args: if cfg!(windows) {
+                vec![
+                    "/C".to_string(),
+                    "echo ready & ping -n 5 127.0.0.1 >NUL".to_string(),
+                ]
+            } else {
+                vec!["-c".to_string(), "sleep 30".to_string()]
+            },
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .await
+        .expect("create_session failed");
+    let sid = created.session_id().to_string();
+
+    // Exact frontend restore sequence: snapshot attach -> reader no-snapshot
+    // attach -> stream_output_after -> release_legacy_attach(2) -> drop stream.
+    let (_snap_handle, _screen) = conn
+        .attach_session(&sid, 80, 24)
+        .await
+        .expect("snapshot attach failed");
+    let reader_handle = conn
+        .attach_session_no_snapshot(&sid, 0, 0)
+        .await
+        .expect("reader attach failed");
+    let stream = reader_handle
+        .stream_output_after(None)
+        .await
+        .expect("stream_output_after failed");
+    reader_handle.release_legacy_attach(2).await;
+
+    let info = conn.get_session(&sid).await.expect("get_session failed");
+    assert_eq!(
+        info.attached_clients, 1,
+        "expected 1 attached client while streaming"
+    );
+
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let info = conn.get_session(&sid).await.expect("get_session failed");
+    assert_eq!(
+        info.attached_clients, 0,
+        "expected 0 attached clients after stream drop"
+    );
+
+    let saved = cterm_app::session_layout::DetachedLayout::new();
+    let (plan, _) = cterm_app::session_layout::reconcile_restore(&saved, &[info]);
+    assert_eq!(
+        plan.windows.len(),
+        1,
+        "detached session must be reclaimable"
+    );
+
+    conn.destroy_session(&sid)
+        .await
+        .expect("destroy_session failed");
+}
+
+#[tokio::test]
+async fn test_frontend_attach_sequence_balances_v010_and_current_daemon() {
+    use cterm_headless::proto::terminal_service_server::TerminalServiceServer;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    // 1. Legacy v0.1.0 semantics.
+    let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy_addr = format!("http://{}", legacy_listener.local_addr().unwrap());
+    let legacy_sessions = std::sync::Arc::new(cterm_headless::session::SessionManager::new());
+    let legacy_service = LegacyV010TerminalService {
+        inner: cterm_headless::service::TerminalServiceImpl::new(
+            legacy_sessions.clone(),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        ),
+        sessions: legacy_sessions,
+    };
+    let legacy_task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(TerminalServiceServer::new(legacy_service))
+            .serve_with_incoming(TcpListenerStream::new(legacy_listener))
+            .await
+            .unwrap();
+    });
+    run_frontend_attach_cycle(&legacy_addr).await;
+    legacy_task.abort();
+
+    // 2. Current daemon semantics.
+    let current_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let current_addr = format!("http://{}", current_listener.local_addr().unwrap());
+    let current_sessions = std::sync::Arc::new(cterm_headless::session::SessionManager::new());
+    let current_service = cterm_headless::service::TerminalServiceImpl::new(
+        current_sessions,
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    let current_task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(TerminalServiceServer::new(current_service))
+            .serve_with_incoming(TcpListenerStream::new(current_listener))
+            .await
+            .unwrap();
+    });
+    run_frontend_attach_cycle(&current_addr).await;
+    current_task.abort();
+}

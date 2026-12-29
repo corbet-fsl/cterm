@@ -179,6 +179,11 @@ pub(crate) fn restore_window_from_state(
                 "Skipping tab '{}' because its complete pane tree could not be restored",
                 tab_state.title
             );
+            rt.block_on(async {
+                for session in &reconnected {
+                    session.handle.release_legacy_attach(1).await;
+                }
+            });
             continue;
         }
         tab_state.pane_layout = Some(layout.clone());

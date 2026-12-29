@@ -2136,6 +2136,11 @@ impl TerminalView {
                 }
             };
 
+            // Balance this `attach_session_no_snapshot` call for v0.1.0
+            // daemons once `stream_output` is live (or on early exit). On
+            // newer daemons `DetachSession(keep_running=true)` is a no-op.
+            let mut pending_legacy_attaches: usize = 1;
+
             if let Err(error) = session.set_base_palette(&base_palette).await {
                 log::warn!("Failed to synchronize frontend palette with daemon: {error}");
             }
@@ -2226,9 +2231,6 @@ impl TerminalView {
                             }
                         }
                         DaemonCommand::Detach { completion } => {
-                            // Stream teardown decrements `attached_clients` on
-                            // the daemon side, so avoid issuing an extra
-                            // `DetachSession` RPC that would double-decrement.
                             exit_notify_command.notify_one();
                             let _ = completion.send(Ok(()));
                             break;
@@ -2457,6 +2459,10 @@ impl TerminalView {
                     loop {
                         let needs_resync = match session.stream_output_after(next_after_seq).await {
                             Ok(mut stream) => {
+                                if pending_legacy_attaches > 0 {
+                                    session.release_legacy_attach(pending_legacy_attaches).await;
+                                    pending_legacy_attaches = 0;
+                                }
                                 use tokio_stream::StreamExt;
                                 let mut lagged = false;
                                 while let Some(result) = stream.next().await {
@@ -2609,6 +2615,10 @@ impl TerminalView {
                 log::warn!("Timed out shutting down daemon event task");
                 event_task.abort();
                 let _ = event_task.await;
+            }
+
+            if pending_legacy_attaches > 0 {
+                session.release_legacy_attach(pending_legacy_attaches).await;
             }
 
             // Signal that the stream has ended

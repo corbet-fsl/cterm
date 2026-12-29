@@ -5735,8 +5735,8 @@ pub fn create_window_from_upgrade(
                     ) {
                         restored.push(pane);
                     }
-                    // `attach_session` does not increment `attached_clients`.
-                    let _ = handle;
+                    // Balance `attach_session` for v0.1.0 daemons (no-op on newer daemons).
+                    rt.block_on(handle.release_legacy_attach(1));
                 }
                 Err(error) => {
                     log::error!("Failed to reconnect session {session_id}: {error}");
@@ -5898,7 +5898,7 @@ fn start_daemon_create_thread(
                 },
             );
 
-            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx, Some(0)).await;
+            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx, Some(0), 0).await;
         });
     })
 }
@@ -5970,7 +5970,16 @@ fn start_daemon_attach_thread(
                 log::warn!("Failed to synchronize frontend state with daemon: {error}");
             }
 
-            run_daemon_io_loop(hwnd, tab_id, terminal, session, cmd_rx, initial_output_seq).await;
+            run_daemon_io_loop(
+                hwnd,
+                tab_id,
+                terminal,
+                session,
+                cmd_rx,
+                initial_output_seq,
+                1,
+            )
+            .await;
         });
     })
 }
@@ -5983,6 +5992,7 @@ async fn run_daemon_io_loop(
     session: cterm_client::SessionHandle,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<DaemonCmd>,
     initial_output_seq: Option<u64>,
+    mut pending_legacy_attaches: usize,
 ) {
     // Shared cancellation for process exit and explicit frontend detach.
     let exit_notify = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -6203,6 +6213,10 @@ async fn run_daemon_io_loop(
             loop {
                 let needs_resync = match session.stream_output_after(next_after_seq).await {
                     Ok(mut stream) => {
+                        if pending_legacy_attaches > 0 {
+                            session.release_legacy_attach(pending_legacy_attaches).await;
+                            pending_legacy_attaches = 0;
+                        }
                         use futures::StreamExt;
                         let mut lagged = false;
                         loop {
@@ -6316,6 +6330,9 @@ async fn run_daemon_io_loop(
         } => {}
     }
 
+    if pending_legacy_attaches > 0 {
+        session.release_legacy_attach(pending_legacy_attaches).await;
+    }
     tty_file_transfer_prompt_registry().cancel_source(hwnd, source_id, &daemon_session_id);
     event_task.abort();
     let _ = event_task.await;

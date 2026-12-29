@@ -2621,9 +2621,13 @@ impl TerminalWidget {
                     }
                 };
 
-                // `attach_session` no longer increments `attached_clients`, so
-                // there is no temporary snapshot attachment to release here.
-                let _ = release_snapshot_attachment;
+                // On v0.1.0 daemons, both `attach_session_no_snapshot` and any
+                // prior snapshot `attach_session` increment `attached_clients`.
+                // Release those counts once `stream_output` is live (or before
+                // exiting if the stream never opens). On newer daemons
+                // `DetachSession(keep_running=true)` is a no-op.
+                let mut pending_legacy_attaches: usize =
+                    1 + usize::from(release_snapshot_attachment);
 
                 if let Err(error) = session.set_base_palette(&base_palette).await {
                     log::warn!("Failed to synchronize frontend palette with daemon: {error}");
@@ -2931,6 +2935,10 @@ impl TerminalWidget {
                         loop {
                             let needs_resync = match session.stream_output_after(next_after_seq).await {
                                 Ok(mut stream) => {
+                                    if pending_legacy_attaches > 0 {
+                                        session.release_legacy_attach(pending_legacy_attaches).await;
+                                        pending_legacy_attaches = 0;
+                                    }
                                     use tokio_stream::StreamExt;
                                     let mut lagged = false;
                                     while let Some(result) = stream.next().await {
@@ -2992,6 +3000,9 @@ impl TerminalWidget {
                     .is_err()
                 {
                     event_task.abort();
+                }
+                if pending_legacy_attaches > 0 {
+                    session.release_legacy_attach(pending_legacy_attaches).await;
                 }
                 drop(session);
                 drop(conn);

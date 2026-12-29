@@ -1495,6 +1495,7 @@ impl AppDelegate {
                             else {
                                 continue;
                             };
+                            recon.handle.release_legacy_attach(1).await;
                             mark_owned_session(&session_id);
                             dispatch2::Queue::main().exec_async(move || {
                                 let mtm = unsafe { MainThreadMarker::new_unchecked() };

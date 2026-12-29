@@ -363,6 +363,26 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Release `count` prior `AttachSession` increments for v0.1.0 `ctermd`
+    /// compatibility.
+    ///
+    /// On v0.1.0 daemons each `AttachSession` increments `attached_clients` and
+    /// `DetachSession(keep_running=true)` decrements it; on newer daemons
+    /// `AttachSession` does not increment and `DetachSession(keep_running=true)`
+    /// is a no-op. Calling this once `stream_output` is open leaves
+    /// `attached_clients` tracked strictly by the live output stream on both
+    /// daemon versions.
+    pub async fn release_legacy_attach(&self, count: usize) {
+        for _ in 0..count {
+            if let Err(error) = self.detach().await {
+                log::warn!(
+                    "Failed to release legacy attach for session {}: {error}",
+                    self.session_id
+                );
+            }
+        }
+    }
+
     /// Destroy this session
     pub async fn destroy(&self) -> Result<()> {
         self.client
