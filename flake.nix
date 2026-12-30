@@ -1,8 +1,8 @@
 {
-  description = "cterm development environment";
+  description = "ctrm development environment";
 
   # Nixpkgs 26.11 dropped x86_64-darwin. Keep the supported 26.05 line while
-  # cterm still ships universal Intel/Apple Silicon macOS builds.
+  # ctrm still ships universal Intel/Apple Silicon macOS builds.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
   outputs = { nixpkgs, ... }:

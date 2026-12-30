@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build the files of a cterm release (run by `cidr release build`; tests ran on the commit):
-#   cterm-v<version>-linux-x86_64.tar.gz    cterm (dynamic glibc), ctermd (static musl), cterm-plugin-host (static musl) + docs/licenses
-#   ctermd-v<version>-linux-x86_64.tar.gz   ctermd (static musl) + docs/licenses
-# cterm is built inside .ci/gtk-shell.nix (GTK4, libadwaita, Pango, Cairo, GLib, protobuf) and patched after the smoke test
-# to use /lib64/ld-linux-x86-64.so.2 with no RPATH/RUNPATH. ctermd and cterm-plugin-host are built static for musl using rust-lld.
+# Build the files of a ctrm release (run by `cidr release build`; tests ran on the commit):
+#   ctrm-v<version>-linux-x86_64.tar.gz    ctrm (dynamic glibc), ctrmd (static musl), ctrm-plugin-host (static musl) + docs/licenses
+#   ctrmd-v<version>-linux-x86_64.tar.gz   ctrmd (static musl) + docs/licenses
+# ctrm is built inside .ci/gtk-shell.nix (GTK4, libadwaita, Pango, Cairo, GLib, protobuf) and patched after the smoke test
+# to use /lib64/ld-linux-x86-64.so.2 with no RPATH/RUNPATH. ctrmd and ctrm-plugin-host are built static for musl using rust-lld.
 # The version and output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
@@ -16,21 +16,21 @@ export CIDR_RELEASE_DIR
 gnu_target=x86_64-unknown-linux-gnu
 musl_target=x86_64-unknown-linux-musl
 
-if [ -z "${CTERM_RELEASE_WORK:-}" ]; then
+if [ -z "${CTRM_RELEASE_WORK:-}" ]; then
   # First pass: take a clean copy of the commit and run this script again inside .ci/gtk-shell.nix.
   root=$(git rev-parse --show-toplevel)
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
   git -C "$root" archive HEAD | tar -x -C "$work"
-  export CTERM_RELEASE_ROOT="$root" CTERM_RELEASE_WORK="$work"
+  export CTRM_RELEASE_ROOT="$root" CTRM_RELEASE_WORK="$work"
   cd "$work"
   nix-shell "$root/.ci/gtk-shell.nix" --run "bash \"$root/.ci/release-build.sh\""
   exit 0
 fi
 
 # Second pass, inside .ci/gtk-shell.nix, in the archived copy of HEAD.
-root=$CTERM_RELEASE_ROOT
-work=$CTERM_RELEASE_WORK
+root=$CTRM_RELEASE_ROOT
+work=$CTRM_RELEASE_WORK
 cd "$work"
 export CARGO_TARGET_DIR="$work/target"
 # No compiler cache, wrapper, or incremental state may affect the release bytes.
@@ -97,33 +97,33 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld
 
 rustc -vV >&2
 cargo build --locked --release --target "$gnu_target" \
-  --package cterm
+  --package ctrm
 cargo build --locked --release --target "$musl_target" \
-  --package cterm-headless \
-  --package cterm-plugin-host
+  --package ctrm-headless \
+  --package ctrm-plugin-host
 gnu_built="$CARGO_TARGET_DIR/$gnu_target/release"
 musl_built="$CARGO_TARGET_DIR/$musl_target/release"
 
-# Smoke-test every binary in a clean environment before patching cterm or packing.
-[ "$(env -i LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" "$gnu_built/cterm" --version)" = "cterm $CIDR_RELEASE_VERSION" ] || {
-  echo "cterm --version does not name $CIDR_RELEASE_VERSION" >&2
+# Smoke-test every binary in a clean environment before patching ctrm or packing.
+[ "$(env -i LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" "$gnu_built/ctrm" --version)" = "ctrm $CIDR_RELEASE_VERSION" ] || {
+  echo "ctrm --version does not name $CIDR_RELEASE_VERSION" >&2
   exit 1
 }
-[ "$(env -i "$musl_built/ctermd" --version)" = "ctermd $CIDR_RELEASE_VERSION" ] || {
-  echo "ctermd --version does not name $CIDR_RELEASE_VERSION" >&2
+[ "$(env -i "$musl_built/ctrmd" --version)" = "ctrmd $CIDR_RELEASE_VERSION" ] || {
+  echo "ctrmd --version does not name $CIDR_RELEASE_VERSION" >&2
   exit 1
 }
-env -i "$musl_built/ctermd" --help >/dev/null || {
-  echo "ctermd --help failed" >&2
+env -i "$musl_built/ctrmd" --help >/dev/null || {
+  echo "ctrmd --help failed" >&2
   exit 1
 }
-env -i "$musl_built/cterm-plugin-host" --help >/dev/null || {
-  echo "cterm-plugin-host does not start" >&2
+env -i "$musl_built/ctrm-plugin-host" --help >/dev/null || {
+  echo "ctrm-plugin-host does not start" >&2
   exit 1
 }
 
-# Repoint cterm from the Nix store dynamic linker to the standard Linux loader and drop RPATH/RUNPATH.
-patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$gnu_built/cterm"
+# Repoint ctrm from the Nix store dynamic linker to the standard Linux loader and drop RPATH/RUNPATH.
+patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$gnu_built/ctrm"
 
 check_prefixes=()
 add_check_prefix() {
@@ -151,23 +151,23 @@ check_no_build_paths() {
   done
 }
 
-check_no_build_paths "$gnu_built/cterm" cterm
-gnu_ph=$(readelf -lW "$gnu_built/cterm")
-gnu_dyn=$(readelf -dW "$gnu_built/cterm")
+check_no_build_paths "$gnu_built/ctrm" ctrm
+gnu_ph=$(readelf -lW "$gnu_built/ctrm")
+gnu_dyn=$(readelf -dW "$gnu_built/ctrm")
 printf '%s\n' "$gnu_ph" | grep -q 'Requesting program interpreter: /lib64/ld-linux-x86-64.so.2\]' || {
-  echo "cterm does not use /lib64/ld-linux-x86-64.so.2" >&2
+  echo "ctrm does not use /lib64/ld-linux-x86-64.so.2" >&2
   exit 1
 }
 printf '%s\n' "$gnu_dyn" | grep -q '(NEEDED).*libc\.so\.6' || {
-  echo "cterm is not a glibc build" >&2
+  echo "ctrm is not a glibc build" >&2
   exit 1
 }
 if printf '%s\n' "$gnu_dyn" | grep -qE '\((RPATH|RUNPATH)\)'; then
-  echo "cterm still has RPATH or RUNPATH" >&2
+  echo "ctrm still has RPATH or RUNPATH" >&2
   exit 1
 fi
 
-for bin in ctermd cterm-plugin-host; do
+for bin in ctrmd ctrm-plugin-host; do
   check_no_build_paths "$musl_built/$bin" "$bin"
   musl_ph=$(readelf -lW "$musl_built/$bin")
   musl_dyn=$(readelf -dW "$musl_built/$bin")
@@ -193,16 +193,16 @@ copy_docs_and_licenses() {
 }
 
 stage="$work/stage"
-client_bundle="cterm-v${CIDR_RELEASE_VERSION}-linux-x86_64"
-daemon_bundle="ctermd-v${CIDR_RELEASE_VERSION}-linux-x86_64"
+client_bundle="ctrm-v${CIDR_RELEASE_VERSION}-linux-x86_64"
+daemon_bundle="ctrmd-v${CIDR_RELEASE_VERSION}-linux-x86_64"
 install -d -m 0755 "$stage/$client_bundle" "$stage/$daemon_bundle"
 
-install -m 0755 "$gnu_built/cterm" "$stage/$client_bundle/cterm"
-install -m 0755 "$musl_built/ctermd" "$stage/$client_bundle/ctermd"
-install -m 0755 "$musl_built/cterm-plugin-host" "$stage/$client_bundle/cterm-plugin-host"
+install -m 0755 "$gnu_built/ctrm" "$stage/$client_bundle/ctrm"
+install -m 0755 "$musl_built/ctrmd" "$stage/$client_bundle/ctrmd"
+install -m 0755 "$musl_built/ctrm-plugin-host" "$stage/$client_bundle/ctrm-plugin-host"
 copy_docs_and_licenses "$stage/$client_bundle"
 
-install -m 0755 "$musl_built/ctermd" "$stage/$daemon_bundle/ctermd"
+install -m 0755 "$musl_built/ctrmd" "$stage/$daemon_bundle/ctrmd"
 copy_docs_and_licenses "$stage/$daemon_bundle"
 
 mkdir -p "$CIDR_RELEASE_DIR"

@@ -1,0 +1,22 @@
+[package]
+name = "ctrm-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated one-shot Wasm command-plugin runner for ctrm"
+
+[[bin]]
+name = "ctrm-plugin-host"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+ctrm-plugin-api.workspace = true
+thiserror.workspace = true
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+wasmi_wasi = { version = "=2.0.6", default-features = false }
+
+[dev-dependencies]
+base64.workspace = true
+tempfile = "3"
+wat = "1.264.0"

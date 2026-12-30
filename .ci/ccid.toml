@@ -1,11 +1,11 @@
 schema = 1
-project = "cterm"
+project = "ctrm"
 
-# Forgejo CI jobs for cterm. The Linux verify job checks formatting, clippy with warnings denied, and the library tests of every crate except the macOS and Windows front ends.
+# Forgejo CI jobs for ctrm. The Linux verify job checks formatting, clippy with warnings denied, and the library tests of every crate except the macOS and Windows front ends.
 # The GTK 4 / libadwaita / protobuf libraries come from .ci/gtk-shell.nix (repository-owned; the checks enter it explicitly).
 # The Wayland pane UI gate (.ci/ui.sh, weston) stays declared outside verify. The repository carries flake.nix for local development shells; CI uses .ci/gtk-shell.nix and the shared toolchain.
 # A separate cross job runs cargo check for Windows and macOS only when code or Cargo manifests/lock change.
-# release-build builds the Linux x86_64 release archives (cterm and ctermd) when a release is dispatched.
+# release-build builds the Linux x86_64 release archives (ctrm and ctrmd) when a release is dispatched.
 
 [checks.fmt]
 kind = "cargo"
@@ -13,22 +13,22 @@ actions = ["fmt"]
 
 [checks.lint]
 kind = "commands"
-commands = [["nix-shell", ".ci/gtk-shell.nix", "--run", "cargo clippy --workspace --exclude cterm-cocoa --exclude cterm-win32 --all-targets --locked -- -D warnings"]]
+commands = [["nix-shell", ".ci/gtk-shell.nix", "--run", "cargo clippy --workspace --exclude ctrm-cocoa --exclude ctrm-win32 --all-targets --locked -- -D warnings"]]
 cache_tools = [["rustc", "-vV"], ["cargo", "--version"], ["nix", "--version"]]
 
 [checks.test]
 kind = "commands"
-commands = [["nix-shell", ".ci/gtk-shell.nix", "--run", "cargo test --workspace --exclude cterm-cocoa --exclude cterm-win32 --lib --locked"]]
+commands = [["nix-shell", ".ci/gtk-shell.nix", "--run", "cargo test --workspace --exclude ctrm-cocoa --exclude ctrm-win32 --lib --locked"]]
 cache_tools = [["rustc", "-vV"], ["cargo", "--version"], ["nix", "--version"]]
 
 [checks.cross-windows]
 kind = "commands"
-commands = [["cargo", "check", "--locked", "--target", "x86_64-pc-windows-gnullvm", "-p", "cterm-win32", "-p", "cterm", "-p", "cterm-headless"]]
+commands = [["cargo", "check", "--locked", "--target", "x86_64-pc-windows-gnullvm", "-p", "ctrm-win32", "-p", "ctrm", "-p", "ctrm-headless"]]
 cache_tools = [["rustc", "-vV"], ["cargo", "--version"], ["protoc", "--version"]]
 
 [checks.cross-macos]
 kind = "commands"
-commands = [["cargo", "check", "--locked", "--target", "aarch64-apple-darwin", "-p", "cterm-cocoa"]]
+commands = [["cargo", "check", "--locked", "--target", "aarch64-apple-darwin", "-p", "ctrm-cocoa"]]
 cache_tools = [["rustc", "-vV"], ["cargo", "--version"], ["protoc", "--version"]]
 
 [checks.ui]

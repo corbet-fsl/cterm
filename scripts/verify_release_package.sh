@@ -39,25 +39,25 @@ verify_licenses() {
 
 verify_client_directory() {
     local root="$1"
-    require_executable "$root/cterm"
-    require_executable "$root/ctermd"
-    require_executable "$root/cterm-plugin-host"
+    require_executable "$root/ctrm"
+    require_executable "$root/ctrmd"
+    require_executable "$root/ctrm-plugin-host"
     require_file "$root/README.md"
     verify_licenses "$root"
 }
 
 verify_daemon_directory() {
     local root="$1"
-    require_executable "$root/ctermd"
+    require_executable "$root/ctrmd"
     require_file "$root/README.md"
     verify_licenses "$root"
 }
 
 verify_macos_app() {
     local app="$1"
-    require_executable "$app/Contents/MacOS/cterm"
-    require_executable "$app/Contents/MacOS/ctermd"
-    require_executable "$app/Contents/MacOS/cterm-plugin-host"
+    require_executable "$app/Contents/MacOS/ctrm"
+    require_executable "$app/Contents/MacOS/ctrmd"
+    require_executable "$app/Contents/MacOS/ctrm-plugin-host"
     require_file "$app/Contents/Info.plist"
     require_file "$app/Contents/Resources/LICENSE"
     require_file "$app/Contents/Resources/THIRD_PARTY_LICENSES.md"
@@ -85,7 +85,7 @@ case "$MODE" in
         ;;
     macos-app-tar)
         tar -xzf "$ARCHIVE" -C "$VERIFY_TMP"
-        verify_macos_app "$VERIFY_TMP/cterm.app"
+        verify_macos_app "$VERIFY_TMP/ctrm.app"
         ;;
     macos-dmg)
         command -v hdiutil >/dev/null || fail "hdiutil is required to verify a DMG"
@@ -93,7 +93,7 @@ case "$MODE" in
         mkdir -p "$MOUNT_POINT"
         hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT_POINT" "$ARCHIVE" -quiet
         DMG_MOUNTED=true
-        verify_macos_app "$MOUNT_POINT/cterm.app"
+        verify_macos_app "$MOUNT_POINT/ctrm.app"
         hdiutil detach "$MOUNT_POINT" -quiet
         DMG_MOUNTED=false
         MOUNT_POINT=""

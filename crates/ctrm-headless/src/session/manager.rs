@@ -1,0 +1,884 @@
+//! Thread-safe session manager
+
+use crate::error::{HeadlessError, Result};
+use crate::proto::{
+    daemon_event, DaemonEvent, SessionCreatedEvent, SessionDestroyedEvent,
+    SessionMetadataChangedEvent,
+};
+use crate::session::{generate_session_id, SessionState};
+use parking_lot::{Mutex, MutexGuard, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+/// Capacity of the daemon-wide event broadcast channel. Events are tiny and
+/// consumed promptly; this only needs to absorb short bursts.
+const DAEMON_EVENT_CAPACITY: usize = 256;
+
+use super::transfer_policy::SharedTransferContext;
+
+#[cfg(any(unix, test))]
+fn apply_relaunch_terminal_state(
+    terminal: &mut ctrm_core::Terminal,
+    cursor_style: ctrm_core::CursorStyle,
+    cursor_blink: bool,
+    screen_snapshot: Option<&ctrm_proto::proto::GetScreenResponse>,
+) {
+    terminal
+        .screen_mut()
+        .configure_cursor(cursor_style, cursor_blink);
+    if let Some(screen_snapshot) = screen_snapshot {
+        ctrm_proto::convert::screen::apply_screen_snapshot(terminal, screen_snapshot);
+    }
+}
+
+/// Thread-safe manager for terminal sessions
+pub struct SessionManager {
+    sessions: RwLock<HashMap<String, Arc<SessionState>>>,
+    /// Human-readable name → session ID index (for latch named sessions)
+    named_sessions: RwLock<HashMap<String, String>>,
+    /// Default scrollback lines for new sessions
+    scrollback_lines: usize,
+    /// Whether at least one session has ever been created
+    had_sessions: AtomicBool,
+    /// Serializes session creation/destruction with exec-in-place relaunch.
+    lifecycle_gate: Mutex<()>,
+    /// Sessions removed from the public map whose non-serializable transfer
+    /// actors are still draining. Relaunch treats every entry as active.
+    draining_tty_transfers: Arc<Mutex<HashSet<String>>>,
+    /// Daemon-wide transfer consent context (operator `[transfer]` config plus
+    /// the process-lifetime bypass keypair). Installed once at startup; every
+    /// session snapshots it before its transfer worker starts.
+    transfer_context: RwLock<SharedTransferContext>,
+    /// Daemon-wide event bus: session lifecycle + metadata changes, fanned out
+    /// to every client's `StreamDaemonEvents` subscription.
+    daemon_event_tx: broadcast::Sender<DaemonEvent>,
+}
+
+/// Keeps new OSC 5113 work and session-map mutations quiesced until relaunch
+/// either execs successfully or returns an error.
+pub struct RelaunchTransferGuard<'a> {
+    manager: &'a SessionManager,
+    _lifecycle: MutexGuard<'a, ()>,
+}
+
+impl Drop for RelaunchTransferGuard<'_> {
+    fn drop(&mut self) {
+        for session in self.manager.list_sessions() {
+            session.resume_tty_transfers();
+        }
+    }
+}
+
+impl SessionManager {
+    /// Create a new session manager with default scrollback (10000 lines)
+    pub fn new() -> Self {
+        Self::with_scrollback(10000)
+    }
+
+    /// Create a new session manager with custom scrollback
+    pub fn with_scrollback(scrollback_lines: usize) -> Self {
+        let (daemon_event_tx, _) = broadcast::channel(DAEMON_EVENT_CAPACITY);
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            named_sessions: RwLock::new(HashMap::new()),
+            scrollback_lines,
+            had_sessions: AtomicBool::new(false),
+            lifecycle_gate: Mutex::new(()),
+            draining_tty_transfers: Arc::new(Mutex::new(HashSet::new())),
+            transfer_context: RwLock::new(SharedTransferContext::default()),
+            daemon_event_tx,
+        }
+    }
+
+    /// Install the daemon-wide transfer consent context (operator config plus
+    /// keypair). Called once at daemon startup; sessions created afterwards
+    /// snapshot it. The stock default (always prompt) applies until then.
+    pub fn set_transfer_context(&self, context: SharedTransferContext) {
+        *self.transfer_context.write() = context;
+    }
+
+    /// The current daemon-wide transfer consent context.
+    pub fn transfer_context(&self) -> SharedTransferContext {
+        self.transfer_context.read().clone()
+    }
+
+    /// Subscribe to the daemon-wide event bus (session lifecycle + metadata).
+    pub fn subscribe_daemon_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.daemon_event_tx.subscribe()
+    }
+
+    /// Broadcast a daemon-wide event to all subscribers. Best-effort: an error
+    /// only means there are currently no subscribers.
+    pub fn broadcast_daemon_event(&self, event: DaemonEvent) {
+        let _ = self.daemon_event_tx.send(event);
+    }
+
+    /// Broadcast a `SessionCreated` event carrying the session's current info.
+    fn broadcast_session_created(&self, session: &SessionState) {
+        self.broadcast_daemon_event(DaemonEvent {
+            event: Some(daemon_event::Event::SessionCreated(SessionCreatedEvent {
+                session: Some(session.to_session_info()),
+            })),
+        });
+    }
+
+    /// Broadcast a `SessionMetadataChanged` event carrying the session's
+    /// current custom title, tab color, and template name.
+    pub fn broadcast_session_metadata_changed(&self, session: &SessionState) {
+        self.broadcast_daemon_event(DaemonEvent {
+            event: Some(daemon_event::Event::SessionMetadataChanged(
+                SessionMetadataChangedEvent {
+                    session_id: session.id.clone(),
+                    custom_title: session.custom_title(),
+                    tab_color: session.tab_color(),
+                    template_name: session.template_name(),
+                },
+            )),
+        });
+    }
+
+    /// Broadcast a `SessionDestroyed` event for the given session id.
+    fn broadcast_session_destroyed(&self, session_id: &str) {
+        self.broadcast_daemon_event(DaemonEvent {
+            event: Some(daemon_event::Event::SessionDestroyed(
+                SessionDestroyedEvent {
+                    session_id: session_id.to_string(),
+                },
+            )),
+        });
+    }
+
+    /// Create a new terminal session
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session(
+        &self,
+        cols: usize,
+        rows: usize,
+        shell: Option<String>,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        term: Option<String>,
+    ) -> Result<Arc<SessionState>> {
+        self.create_session_with_size(
+            ctrm_core::PtySize {
+                cols: cols.clamp(1, u16::MAX as usize) as u16,
+                rows: rows.clamp(1, u16::MAX as usize) as u16,
+                ..Default::default()
+            },
+            shell,
+            args,
+            cwd,
+            env,
+            term,
+        )
+    }
+
+    /// Create a terminal session with complete cell and pixel dimensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_size(
+        &self,
+        size: ctrm_core::PtySize,
+        shell: Option<String>,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        term: Option<String>,
+    ) -> Result<Arc<SessionState>> {
+        self.create_session_with_size_and_palette(
+            size,
+            shell,
+            args,
+            cwd,
+            env,
+            term,
+            None,
+            ctrm_core::FrontendState::default(),
+            ctrm_core::CursorStyle::Block,
+            true,
+        )
+    }
+
+    /// Create a terminal session with complete geometry and an authoritative
+    /// frontend palette installed before the reader processes child output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_size_and_palette(
+        &self,
+        size: ctrm_core::PtySize,
+        shell: Option<String>,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        term: Option<String>,
+        base_palette: Option<ctrm_core::ColorPalette>,
+        frontend_state: ctrm_core::FrontendState,
+        cursor_style: ctrm_core::CursorStyle,
+        cursor_blink: bool,
+    ) -> Result<Arc<SessionState>> {
+        let _lifecycle = self.lifecycle_gate.lock();
+        let size = size.normalized();
+        let cols = size.cols as usize;
+        let rows = size.rows as usize;
+        let id = generate_session_id();
+
+        // Check for collision (extremely unlikely with UUID v4)
+        if self.sessions.read().contains_key(&id) {
+            return Err(HeadlessError::SessionAlreadyExists(id));
+        }
+
+        // Advertise the daemon bypass public key to the child, exactly as
+        // Kitty does for every child (`kitty/child.py:385`). A client-supplied
+        // value is overwritten so a child cannot spoof the terminal identity.
+        let transfer_context = self.transfer_context();
+        let mut env = env;
+        transfer_context.inject_child_env(&mut env);
+        let state = SessionState::new(
+            id.clone(),
+            size,
+            shell,
+            args,
+            cwd,
+            env,
+            term,
+            self.scrollback_lines,
+        )?;
+        state.set_transfer_context(transfer_context);
+
+        if let Some(palette) = base_palette {
+            state.set_base_palette(palette);
+        }
+        state.set_frontend_state(frontend_state);
+        state.configure_cursor(cursor_style, cursor_blink);
+
+        // Start the PTY reader task
+        let state = state.start_reader()?;
+
+        // Store the session
+        self.had_sessions.store(true, Ordering::Relaxed);
+        self.sessions.write().insert(id, Arc::clone(&state));
+
+        log::info!("Created session {} ({}x{})", state.id, cols, rows);
+
+        self.broadcast_session_created(&state);
+
+        Ok(state)
+    }
+
+    /// Create a new session backed by a native SSH connection (puressh).
+    ///
+    /// Returns immediately with a "connecting" session; the SSH connection is
+    /// established on a background task, surfacing any interactive prompts via
+    /// the session's event stream. Must be called from within the Tokio runtime.
+    pub fn create_ssh_session(
+        &self,
+        cols: usize,
+        rows: usize,
+        ssh_config: ctrm_core::SshConfig,
+    ) -> Result<Arc<SessionState>> {
+        self.create_ssh_session_with_size(
+            ctrm_core::PtySize {
+                cols: cols.clamp(1, u16::MAX as usize) as u16,
+                rows: rows.clamp(1, u16::MAX as usize) as u16,
+                ..Default::default()
+            },
+            ssh_config,
+        )
+    }
+
+    /// Create a native SSH session with complete cell and pixel dimensions.
+    pub fn create_ssh_session_with_size(
+        &self,
+        size: ctrm_core::PtySize,
+        ssh_config: ctrm_core::SshConfig,
+    ) -> Result<Arc<SessionState>> {
+        self.create_ssh_session_with_size_and_palette(
+            size,
+            ssh_config,
+            None,
+            ctrm_core::FrontendState::default(),
+            ctrm_core::CursorStyle::Block,
+            true,
+        )
+    }
+
+    /// Create a native SSH session with complete geometry and frontend palette.
+    pub fn create_ssh_session_with_size_and_palette(
+        &self,
+        size: ctrm_core::PtySize,
+        ssh_config: ctrm_core::SshConfig,
+        base_palette: Option<ctrm_core::ColorPalette>,
+        frontend_state: ctrm_core::FrontendState,
+        cursor_style: ctrm_core::CursorStyle,
+        cursor_blink: bool,
+    ) -> Result<Arc<SessionState>> {
+        let _lifecycle = self.lifecycle_gate.lock();
+        let size = size.normalized();
+        let cols = size.cols as usize;
+        let rows = size.rows as usize;
+        let id = generate_session_id();
+
+        if self.sessions.read().contains_key(&id) {
+            return Err(HeadlessError::SessionAlreadyExists(id));
+        }
+
+        let host = ssh_config.host.clone();
+        let state = SessionState::new_ssh_connecting(id.clone(), size, self.scrollback_lines);
+        // Remote children get no local environment, but their transfer worker
+        // still evaluates under the operator config and daemon keypair.
+        state.set_transfer_context(self.transfer_context());
+        if let Some(palette) = base_palette {
+            state.set_base_palette(palette);
+        }
+        state.set_frontend_state(frontend_state);
+        state.configure_cursor(cursor_style, cursor_blink);
+
+        // Store the session before driving the connection so prompt/event
+        // subscribers can attach immediately.
+        self.had_sessions.store(true, Ordering::Relaxed);
+        self.sessions.write().insert(id, Arc::clone(&state));
+
+        // Drive the SSH connection (and prompts) on a background task.
+        state.spawn_ssh_connect(ssh_config, size);
+
+        log::info!(
+            "Created SSH session {} to {} ({}x{}, connecting)",
+            state.id,
+            host,
+            cols,
+            rows
+        );
+
+        self.broadcast_session_created(&state);
+
+        Ok(state)
+    }
+
+    /// Get a session by ID
+    pub fn get_session(&self, id: &str) -> Result<Arc<SessionState>> {
+        self.sessions
+            .read()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| HeadlessError::SessionNotFound(id.to_string()))
+    }
+
+    /// List all sessions
+    pub fn list_sessions(&self) -> Vec<Arc<SessionState>> {
+        self.sessions.read().values().cloned().collect()
+    }
+
+    /// Destroy a session
+    pub async fn destroy_session(&self, id: &str, signal: Option<i32>) -> Result<()> {
+        let session = {
+            let _lifecycle = self.lifecycle_gate.lock();
+            let session = self
+                .sessions
+                .write()
+                .remove(id)
+                .ok_or_else(|| HeadlessError::SessionNotFound(id.to_string()))?;
+
+            // Reject new filesystem commands before releasing the lifecycle
+            // gate. A concurrent relaunch can no longer observe this session,
+            // while its actor is drained explicitly below.
+            session.quiesce_tty_transfers();
+            self.draining_tty_transfers.lock().insert(id.to_string());
+            self.named_sessions.write().retain(|_, v| v != id);
+            session
+        };
+
+        // Send signal to terminate the process
+        #[cfg(unix)]
+        let sig = signal.unwrap_or(libc::SIGHUP);
+        #[cfg(not(unix))]
+        let sig = signal.unwrap_or(15); // SIGTERM
+
+        session.terminate_and_reap(sig);
+        // A spawned cleanup is not cancelled when the requesting gRPC future
+        // disconnects. The draining marker is removed only after staging and
+        // the actor queue are fully gone.
+        let draining = Arc::clone(&self.draining_tty_transfers);
+        let draining_id = id.to_string();
+        tokio::spawn(async move {
+            session.shutdown_tty_transfers().await;
+            draining.lock().remove(&draining_id);
+        })
+        .await
+        .map_err(|error| {
+            HeadlessError::Internal(format!("OSC 5113 session cleanup failed: {error}"))
+        })?;
+
+        log::info!("Destroyed session {}", id);
+
+        self.broadcast_session_destroyed(id);
+
+        Ok(())
+    }
+
+    /// Restore a session from a raw FD (used during relaunch).
+    ///
+    /// # Safety
+    /// The caller must ensure `fd` is a valid PTY master FD and `child_pid` is correct.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn restore_session(
+        &self,
+        id: String,
+        fd: i32,
+        child_pid: i32,
+        cols: usize,
+        rows: usize,
+        custom_title: String,
+        tab_color: String,
+        template_name: String,
+        cursor_style: ctrm_core::CursorStyle,
+        cursor_blink: bool,
+        scrollback_lines: usize,
+        screen_snapshot: Option<&ctrm_proto::proto::GetScreenResponse>,
+    ) -> Result<Arc<SessionState>> {
+        let _lifecycle = self.lifecycle_gate.lock();
+        let state = SessionState::from_raw_fd(
+            id.clone(),
+            fd,
+            child_pid,
+            cols,
+            rows,
+            custom_title,
+            tab_color,
+            template_name,
+            scrollback_lines,
+        )?;
+
+        // Install native defaults and the saved screen atomically before the
+        // reader can process new PTY output.
+        state.with_terminal_mut(|term| {
+            apply_relaunch_terminal_state(term, cursor_style, cursor_blink, screen_snapshot);
+        });
+        // The relaunched child keeps its pre-exec environment (including the
+        // previous keypair's advertisement, which now fails closed to prompt);
+        // its worker still evaluates under the current operator config.
+        state.set_transfer_context(self.transfer_context());
+
+        // The saved screen must be authoritative before the reader can consume
+        // bytes written while ctrmd was exec'ing; otherwise applying it later
+        // can overwrite newly parsed output.
+        let state = state.start_reader()?;
+
+        self.had_sessions.store(true, Ordering::Relaxed);
+        self.sessions.write().insert(id.clone(), Arc::clone(&state));
+
+        log::info!(
+            "Restored session {} (fd={}, pid={}, {}x{})",
+            id,
+            fd,
+            child_pid,
+            cols,
+            rows
+        );
+
+        self.broadcast_session_created(&state);
+
+        Ok(state)
+    }
+
+    /// Get or create a session by human-readable name.
+    ///
+    /// If a running session with this name exists, returns it.
+    /// Otherwise creates a new session and registers the name mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_create_named_session(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        shell: Option<String>,
+        env: Vec<(String, String)>,
+        term: Option<String>,
+    ) -> Result<Arc<SessionState>> {
+        // Check for existing named session
+        {
+            let named = self.named_sessions.read();
+            if let Some(id) = named.get(name) {
+                let sessions = self.sessions.read();
+                if let Some(session) = sessions.get(id) {
+                    if session.is_running() {
+                        log::info!("Attaching to existing session '{}' ({})", name, id);
+                        return Ok(Arc::clone(session));
+                    }
+                }
+            }
+        }
+
+        // Create new session
+        let session = self.create_session(cols, rows, shell, Vec::new(), None, env, term)?;
+
+        // Register the name
+        session.set_session_name(Some(name.to_string()));
+        self.named_sessions
+            .write()
+            .insert(name.to_string(), session.id.clone());
+
+        log::info!("Created named session '{}' ({})", name, session.id);
+        Ok(session)
+    }
+
+    /// Look up a session by human-readable name.
+    pub fn get_session_by_name(&self, name: &str) -> Option<Arc<SessionState>> {
+        let named = self.named_sessions.read();
+        let id = named.get(name)?;
+        let sessions = self.sessions.read();
+        sessions.get(id).cloned()
+    }
+
+    /// Get the number of active sessions
+    pub fn session_count(&self) -> usize {
+        self.sessions.read().len()
+    }
+
+    /// Whether at least one session has ever been created
+    pub fn had_sessions(&self) -> bool {
+        self.had_sessions.load(Ordering::Relaxed)
+    }
+
+    /// Freeze session-map mutation and reject new OSC 5113 starts, then prove
+    /// that no actor queue, approval, or approved filesystem session remains.
+    pub fn begin_relaunch_transfer_quiesce(
+        &self,
+    ) -> std::result::Result<RelaunchTransferGuard<'_>, Vec<String>> {
+        let lifecycle = self.lifecycle_gate.lock();
+        let sessions = self.list_sessions();
+        for session in &sessions {
+            session.quiesce_tty_transfers();
+        }
+        let mut active: Vec<_> = self.draining_tty_transfers.lock().iter().cloned().collect();
+        active.extend(
+            sessions
+                .iter()
+                .filter(|session| session.has_active_tty_transfers())
+                .map(|session| session.id.clone()),
+        );
+        active.sort();
+        active.dedup();
+        if !active.is_empty() {
+            for session in sessions {
+                session.resume_tty_transfers();
+            }
+            return Err(active);
+        }
+        Ok(RelaunchTransferGuard {
+            manager: self,
+            _lifecycle: lifecycle,
+        })
+    }
+
+    /// Clean up dead sessions, returns the number of sessions removed
+    pub fn cleanup_dead_sessions(&self) -> usize {
+        // Snapshot (id, Arc) pairs under a SHORT read lock, without holding
+        // `lifecycle_gate` or calling `is_running()`. A single session blocked
+        // on its terminal lock must never stall session creation, destruction,
+        // relaunch, or listing across the daemon.
+        let snapshot: Vec<(String, Arc<SessionState>)> = {
+            let sessions = self.sessions.read();
+            sessions
+                .iter()
+                .map(|(id, s)| (id.clone(), Arc::clone(s)))
+                .collect()
+        };
+
+        // Check liveness without holding any manager lock.
+        let mut dead_candidates = Vec::new();
+        for (id, session) in snapshot {
+            if !session.is_running() {
+                dead_candidates.push((id, session));
+            }
+        }
+        if dead_candidates.is_empty() {
+            return 0;
+        }
+
+        // Re-acquire `lifecycle_gate` only to quiesce and remove candidates
+        // that are still registered.
+        let removed_ids = {
+            let _lifecycle = self.lifecycle_gate.lock();
+            let mut dead_ids = Vec::new();
+            {
+                let sessions = self.sessions.read();
+                for (id, session) in &dead_candidates {
+                    if !sessions.contains_key(id) {
+                        continue;
+                    }
+                    // Close admission before checking the actor. The PTY reader may
+                    // have parsed its final chunk but not yet submitted the contained
+                    // command; the controller's double-check then rejects that race.
+                    session.quiesce_tty_transfers();
+                    if !session.has_active_tty_transfers() {
+                        dead_ids.push(id.clone());
+                    }
+                    // Active dead sessions stay quiesced until the EOF reader drains
+                    // them, then the next cleanup pass can remove them safely.
+                }
+            }
+
+            let mut removed = Vec::new();
+            if !dead_ids.is_empty() {
+                let mut sessions = self.sessions.write();
+                let mut named = self.named_sessions.write();
+                for id in dead_ids {
+                    if sessions.remove(&id).is_some() {
+                        // Clean up named session mapping
+                        named.retain(|_, v| v != &id);
+                        log::info!("Cleaned up dead session {}", id);
+                        removed.push(id);
+                    }
+                }
+            }
+            removed
+        };
+
+        // Notify clients after releasing all locks.
+        let count = removed_ids.len();
+        for id in &removed_ids {
+            self.broadcast_session_destroyed(id);
+        }
+        count
+    }
+}
+
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+impl SessionManager {
+    pub(crate) fn insert_test_session(&self, session: Arc<SessionState>) {
+        self.sessions.write().insert(session.id.clone(), session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_session_manager_new() {
+        let manager = SessionManager::new();
+        assert_eq!(manager.session_count(), 0);
+    }
+
+    #[test]
+    fn test_session_not_found() {
+        let manager = SessionManager::new();
+        let result = manager.get_session("nonexistent");
+        assert!(matches!(result, Err(HeadlessError::SessionNotFound(_))));
+    }
+
+    #[test]
+    fn relaunch_snapshot_precedes_new_output_and_keeps_cursor_defaults() {
+        let mut source =
+            ctrm_core::Terminal::new(32, 2, ctrm_core::screen::ScreenConfig::default());
+        source.process(b"before");
+        let snapshot = ctrm_proto::convert::screen::screen_to_proto(source.screen(), true);
+
+        let mut restored =
+            ctrm_core::Terminal::new(32, 2, ctrm_core::screen::ScreenConfig::default());
+        apply_relaunch_terminal_state(
+            &mut restored,
+            ctrm_core::CursorStyle::Bar,
+            false,
+            Some(&snapshot),
+        );
+        // Models bytes buffered in the PTY while ctrmd was exec'ing. The
+        // reader starts only after the helper above has returned.
+        restored.process(b"after");
+
+        assert!(restored.screen().grid().text().contains("beforeafter"));
+        assert_eq!(restored.screen().cursor.style, ctrm_core::CursorStyle::Bar);
+        assert!(!restored.screen().cursor.blink.enabled());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relaunch_quiescence_rejects_new_transfers_and_refuses_active_sessions() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_session(
+                80,
+                24,
+                Some("/bin/sh".to_string()),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let (_, mut approvals) = session.subscribe_tty_transfer_prompts();
+
+        let guard = manager.begin_relaunch_transfer_quiesce().unwrap();
+        session
+            .process_output(b"\x1b]5113;ac=send;id=blocked-during-relaunch\x1b\\")
+            .await;
+        assert!(matches!(
+            approvals.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        drop(guard);
+
+        session
+            .process_output(b"\x1b]5113;ac=send;id=active-transfer\x1b\\")
+            .await;
+        let approval = tokio::time::timeout(std::time::Duration::from_secs(1), approvals.recv())
+            .await
+            .expect("approval event timed out")
+            .expect("approval channel closed");
+        assert_eq!(approval.transfer_id, "active-transfer");
+        assert!(session.has_active_tty_transfers());
+
+        let active_sessions = manager
+            .begin_relaunch_transfer_quiesce()
+            .err()
+            .expect("active transfer must refuse relaunch");
+        assert_eq!(
+            active_sessions.as_slice(),
+            std::slice::from_ref(&session.id)
+        );
+        assert!(
+            session
+                .respond_tty_transfer_approval(approval.request_id, true)
+                .await
+        );
+
+        manager.destroy_session(&session.id, None).await.unwrap();
+        assert!(!session.has_active_tty_transfers());
+        assert!(session.subscribe_tty_transfer_prompts().0.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_dead_sessions_does_not_hold_lifecycle_gate_while_probing() {
+        let manager = Arc::new(SessionManager::new());
+        let session = manager
+            .create_session(
+                80,
+                24,
+                Some("/bin/sh".to_string()),
+                vec!["-c".to_string(), "sleep 5".to_string()],
+                None,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let locked_session = Arc::clone(&session);
+        let lock_holder = std::thread::spawn(move || {
+            locked_session.with_terminal_mut(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("lock holder did not acquire terminal lock");
+
+        let cleanup_manager = Arc::clone(&manager);
+        let cleanup_thread = std::thread::spawn(move || cleanup_manager.cleanup_dead_sessions());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert!(
+            !cleanup_thread.is_finished(),
+            "cleanup_dead_sessions should be blocked on the session terminal lock"
+        );
+        assert!(
+            manager.lifecycle_gate.try_lock().is_some(),
+            "cleanup_dead_sessions must not hold lifecycle_gate while probing is_running()"
+        );
+
+        let _ = release_tx.send(());
+        let cleaned = cleanup_thread.join().unwrap();
+        lock_holder.join().unwrap();
+        assert_eq!(cleaned, 0);
+
+        manager.destroy_session(&session.id, None).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_reaped(pid: i32) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let ret = unsafe { libc::kill(pid, 0) };
+                if ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child process was not reaped (still exists or zombie)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn destroy_session_reaps_local_child_without_zombie() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_session(
+                80,
+                24,
+                Some("/bin/sh".to_string()),
+                vec!["-c".to_string(), "sleep 30".to_string()],
+                None,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let pid = session
+            .child_pid()
+            .expect("local session must have child pid");
+        assert!(pid > 0);
+
+        manager.destroy_session(&session.id, None).await.unwrap();
+        wait_for_pid_reaped(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn natural_exit_reaps_local_child_without_zombie() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_session(
+                80,
+                24,
+                Some("/bin/sh".to_string()),
+                vec!["-c".to_string(), "exit 0".to_string()],
+                None,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let pid = session
+            .child_pid()
+            .expect("local session must have child pid");
+        assert!(pid > 0);
+
+        wait_for_pid_reaped(pid).await;
+        assert!(!session.is_running());
+    }
+
+    #[tokio::test]
+    async fn exited_ssh_session_is_reported_dead_and_cleaned_up() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_ssh_session(80, 24, ctrm_core::SshConfig::default())
+            .unwrap();
+        session.terminate_and_reap(15);
+        assert!(!session.is_running());
+        assert_eq!(manager.cleanup_dead_sessions(), 1);
+        assert_eq!(manager.session_count(), 0);
+    }
+}

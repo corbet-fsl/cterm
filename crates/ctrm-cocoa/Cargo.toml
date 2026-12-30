@@ -1,0 +1,51 @@
+[package]
+name = "ctrm-cocoa"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native macOS UI for ctrm using AppKit and CoreGraphics"
+
+[dependencies]
+# Internal crates
+ctrm-core.workspace = true
+ctrm-client.workspace = true
+ctrm-proto.workspace = true
+ctrm-ui.workspace = true
+ctrm-app.workspace = true
+
+# Logging
+log.workspace = true
+env_logger.workspace = true
+
+# Error handling
+anyhow.workspace = true
+thiserror.workspace = true
+
+# Async runtime
+tokio.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+
+# objc2 ecosystem for macOS
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-graphics.workspace = true
+objc2-quartz-core.workspace = true
+objc2-user-notifications.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+
+# Synchronization
+parking_lot.workspace = true
+
+# Image encoding for save
+image.workspace = true
+
+# CLI parsing
+clap.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true

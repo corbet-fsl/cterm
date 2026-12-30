@@ -1,5 +1,5 @@
 [package]
-name = "cterm"
+name = "ctrm"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,44 +8,44 @@ license.workspace = true
 description.workspace = true
 
 [[bin]]
-name = "cterm"
+name = "ctrm"
 path = "src/main.rs"
 
 [dependencies]
 # Platform-specific UI backends
 [target.'cfg(target_os = "macos")'.dependencies]
-cterm-cocoa = { path = "crates/cterm-cocoa" }
+ctrm-cocoa = { path = "crates/ctrm-cocoa" }
 
 [target.'cfg(all(not(target_os = "macos"), not(target_os = "windows")))'.dependencies]
-cterm-gtk = { path = "crates/cterm-gtk", features = ["adwaita"] }
+ctrm-gtk = { path = "crates/ctrm-gtk", features = ["adwaita"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-cterm-win32 = { path = "crates/cterm-win32" }
+ctrm-win32 = { path = "crates/ctrm-win32" }
 
 [workspace]
 resolver = "2"
 members = [
-    "crates/cterm-core",
-    "crates/cterm-ui",
-    "crates/cterm-app",
-    "crates/cterm-proto",
-    "crates/cterm-client",
-    "crates/cterm-plugin-api",
-    "crates/cterm-plugin-host",
-    "crates/cterm-gtk",
-    "crates/cterm-cocoa",
-    "crates/cterm-win32",
-    "crates/cterm-headless",
+    "crates/ctrm-core",
+    "crates/ctrm-ui",
+    "crates/ctrm-app",
+    "crates/ctrm-proto",
+    "crates/ctrm-client",
+    "crates/ctrm-plugin-api",
+    "crates/ctrm-plugin-host",
+    "crates/ctrm-gtk",
+    "crates/ctrm-cocoa",
+    "crates/ctrm-win32",
+    "crates/ctrm-headless",
 ]
-default-members = [".", "crates/cterm-headless"]
+default-members = [".", "crates/ctrm-headless"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.99"
-authors = ["cterm contributors"]
+authors = ["ctrm contributors"]
 license = "FSL-1.1-ALv2"
-repository = "https://git.corbet.ch/corbet-fsl/cterm"
+repository = "https://git.corbet.ch/corbet-fsl/ctrm"
 description = "A high-performance, customizable terminal emulator"
 
 [workspace.dependencies]
@@ -150,14 +150,14 @@ block2 = "0.6"
 dispatch2 = "0.3"
 
 # Internal crates
-cterm-core = { path = "crates/cterm-core" }
-cterm-ui = { path = "crates/cterm-ui" }
-cterm-app = { path = "crates/cterm-app" }
-cterm-proto = { path = "crates/cterm-proto" }
-cterm-client = { path = "crates/cterm-client" }
-cterm-plugin-api = { path = "crates/cterm-plugin-api" }
-cterm-plugin-host = { path = "crates/cterm-plugin-host" }
-cterm-headless = { path = "crates/cterm-headless" }
+ctrm-core = { path = "crates/ctrm-core" }
+ctrm-ui = { path = "crates/ctrm-ui" }
+ctrm-app = { path = "crates/ctrm-app" }
+ctrm-proto = { path = "crates/ctrm-proto" }
+ctrm-client = { path = "crates/ctrm-client" }
+ctrm-plugin-api = { path = "crates/ctrm-plugin-api" }
+ctrm-plugin-host = { path = "crates/ctrm-plugin-host" }
+ctrm-headless = { path = "crates/ctrm-headless" }
 
 [profile.release]
 lto = true

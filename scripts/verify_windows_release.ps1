@@ -10,7 +10,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("cterm-package-" + [guid]::NewGuid())
+$temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("ctrm-package-" + [guid]::NewGuid())
 
 function Assert-File {
     param([string]$Path)
@@ -57,15 +57,15 @@ try {
     Expand-Archive -LiteralPath $ClientZip -DestinationPath $clientExtract
     Expand-Archive -LiteralPath $DaemonZip -DestinationPath $daemonExtract
 
-    $clientRoot = Join-Path $clientExtract "cterm-windows-x86_64"
-    Assert-File (Join-Path $clientRoot "cterm.exe")
-    Assert-File (Join-Path $clientRoot "ctermd.exe")
-    Assert-File (Join-Path $clientRoot "cterm-plugin-host.exe")
+    $clientRoot = Join-Path $clientExtract "ctrm-windows-x86_64"
+    Assert-File (Join-Path $clientRoot "ctrm.exe")
+    Assert-File (Join-Path $clientRoot "ctrmd.exe")
+    Assert-File (Join-Path $clientRoot "ctrm-plugin-host.exe")
     Assert-File (Join-Path $clientRoot "README.md")
     Assert-Licenses $clientRoot
 
-    $daemonRoot = Join-Path $daemonExtract "ctermd-windows-x86_64"
-    Assert-File (Join-Path $daemonRoot "ctermd.exe")
+    $daemonRoot = Join-Path $daemonExtract "ctrmd-windows-x86_64"
+    Assert-File (Join-Path $daemonRoot "ctrmd.exe")
     Assert-File (Join-Path $daemonRoot "README.md")
     Assert-Licenses $daemonRoot
 
@@ -75,7 +75,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Release package contract: 7-Zip could not inspect $Installer"
     }
-    foreach ($requiredName in @("cterm.exe", "ctermd.exe", "cterm-plugin-host.exe", "THIRD_PARTY_LICENSES.md", "KARPELESLAB-CTERM-MIT.txt")) {
+    foreach ($requiredName in @("ctrm.exe", "ctrmd.exe", "ctrm-plugin-host.exe", "THIRD_PARTY_LICENSES.md", "KARPELESLAB-CTERM-MIT.txt")) {
         if ($installerListing -notmatch [regex]::Escape($requiredName)) {
             throw "Release package contract: installer does not contain $requiredName"
         }

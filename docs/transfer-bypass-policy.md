@@ -3,7 +3,7 @@
 Status: **decided by Julian 2026-09-07, following agent recommendations.**
 The consent *mechanism* is implemented with defaults unchanged (still always
 prompts out of the box); the policy below is now the authorized design.
-`TtyTransferBypassKind` (`crates/cterm-app/src/kitty_file_transfer.rs`) and
+`TtyTransferBypassKind` (`crates/ctrm-app/src/kitty_file_transfer.rs`) and
 the legacy `evaluate_transfer_bypass` still resolve every request to
 `BypassDecision::Prompt`, and the regression tests
 `bypass_evaluation_is_default_deny_for_every_kind` and
@@ -16,7 +16,7 @@ evaluation to `Prompt` for every bypass kind, direction, and wire credential.
 
 ## Mechanism status (implemented, defaults unchanged)
 
-- Credential verification (`crates/cterm-app/src/transfer_bypass.rs`),
+- Credential verification (`crates/ctrm-app/src/transfer_bypass.rs`),
   checked against Kitty 0.48.2's `check_bypass`
   (`kitty/file_transmission.py`): `sha256(request_id + ";" + password)` with
   constant-time compare, plus the `kitty-1:` AES-256-GCM JSON envelope
@@ -26,7 +26,7 @@ evaluation to `Prompt` for every bypass kind, direction, and wire credential.
   empty password refuses the `kitty-1` arm too, GCM tags must be 16 bytes,
   timestamps must be plain ASCII digits, envelopes over 512 bytes refuse, and
   degenerate peer keys refuse.
-- Config shape (`[transfer]` in `crates/cterm-app/src/config.rs`), stealing
+- Config shape (`[transfer]` in `crates/ctrm-app/src/config.rs`), stealing
   Kitty's `clipboard_control` vocabulary: `bypass_password` (unset by
   default), per-direction `send`/`receive` as `allow`|`ask`|`deny` (unset by
   default, behaving as `ask`; invalid words parse to `ask`).
@@ -41,8 +41,8 @@ evaluation to `Prompt` for every bypass kind, direction, and wire credential.
   request id, transfer id, direction, decision, bypass kind evaluated, and the
   authorizing token hash — never the token or password.
 - Daemon wiring (live, defaults unchanged): the daemon worker
-  (`cterm-headless/src/session/tty_transfer.rs`) consults the seam at session
-  start via `DaemonTransferContext` (`cterm-headless/src/session/transfer_policy.rs`,
+  (`ctrm-headless/src/session/tty_transfer.rs`) consults the seam at session
+  start via `DaemonTransferContext` (`ctrm-headless/src/session/transfer_policy.rs`,
   loaded from `[transfer]` at startup in `server.rs`, snapshotted per session
   in `manager.rs`/`state.rs`), holds one process-lifetime
   `TransferBypassKeypair` (generated at startup like Kitty's per-`Boss` key in
@@ -67,7 +67,7 @@ Kitty's OSC 5113 file transfer lets any process that can write to the PTY
 
 - **Send direction**: after one approval, the peer supplies file names,
   contents, and POSIX metadata. Approval therefore grants the peer the
-  ability to create or atomically replace **any file the ctermd account can
+  ability to create or atomically replace **any file the ctrmd account can
   write**, including dotfiles, keys, and scheduled-task definitions. File
   names arrive *after* approval, so the prompt cannot show what will land.
 - **Receive direction**: the peer names local paths it wants read back over
@@ -85,20 +85,20 @@ a human noticing, prompt fatigue leading to reflexive approval, and
 session-id/token confusion across reconnects.
 
 Out of scope for this policy: sandboxing the daemon account itself, SSH-level
-authentication, and endpoint compromise (if ctermd's account is owned, no
+authentication, and endpoint compromise (if ctrmd's account is owned, no
 prompt helps).
 
 ## Proposed bypass conditions (all require Julian's go)
 
 1. **Same-TTY pre-authorized sessions.** The local user runs an explicit
-   opt-in command (e.g. `cterm transfer --allow-once --session <id>`) in the
+   opt-in command (e.g. `ctrm transfer --allow-once --session <id>`) in the
    same terminal session, which mints a single-use, short-lived
    pre-authorization bound to the exact `(daemon session, transfer id)` pair.
    Only the *next* matching request skips the dialog; everything else still
    prompts. Pre-authorizations die with the session and never survive daemon
    relaunch.
 2. **Loopback automation.** Transfers where the PTY peer provably is the
-   local machine itself (cterm's own scripts/tests driving a local shell),
+   local machine itself (ctrm's own scripts/tests driving a local shell),
    gated behind an explicit per-session flag set from the UI process — never
    inferred from wire bytes. Intended for scripted tests and local tooling,
    not for general use.
@@ -153,7 +153,7 @@ logged; a bypass adds rows, never removes them:
 1. Condition 1 (same-TTY `--allow-once`): **APPROVED and IMPLEMENTED.**
    An explicit opt-in command in the same terminal session mints a
    single-use pre-authorization for the exact `(daemon session, transfer
-   id)` pair: `cterm transfer --allow-once --session <id>` arms the next
+   id)` pair: `ctrm transfer --allow-once --session <id>` arms the next
    session-start (`--transfer-id` binds one exact transfer instead).
    Daemon-side single-use consumption happens at session-start
    evaluation *after* an explicit direction deny (which still refuses

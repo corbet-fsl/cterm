@@ -9,6 +9,15 @@ is omitted for readability.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+### Changed
+
+- **The project is now called ctrm** (it was cterm up to 0.2.0). The programs are `ctrm`, `ctrmd` and `ctrm-plugin-host`,
+  the settings folder is `~/.config/ctrm`, environment variables start with `CTRM_`, the application id is
+  `com.ctrm.terminal`. Settings of a cterm installation are moved to the new name on first start; shells still running in a
+  cterm daemon are not taken over. Entries below use the old name.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

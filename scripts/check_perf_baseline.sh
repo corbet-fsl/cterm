@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Hardware-normalized performance regression gate for the deterministic
-# cterm-core Criterion suite (inventory and threshold scheme:
-# crates/cterm-core/benches/README.md).
+# ctrm-core Criterion suite (inventory and threshold scheme:
+# crates/ctrm-core/benches/README.md).
 #
 #   scripts/check_perf_baseline.sh mint  [--baseline NAME] [--quick] [--benches "parser resize_reflow"] [-- criterion-filter...]
 #   scripts/check_perf_baseline.sh check [--baseline NAME] [--threshold-pct N] [--ceilings FILE] [--quick] [--benches ...] [-- criterion-filter...]
@@ -26,9 +26,9 @@
 # host-specific on purpose and are NOT committed -- mint them per runner
 # from a known-good run (see benches/README.md).
 #
-# --quick sets CTERM_BENCH_* overrides for a seconds-long smoke run
+# --quick sets CTRM_BENCH_* overrides for a seconds-long smoke run
 # (mint+check round-trip). Full runs take a few minutes locally; full runs
-# are CI's job. Plain `cargo bench -p cterm-core` behavior is unchanged.
+# are CI's job. Plain `cargo bench -p ctrm-core` behavior is unchanged.
 #
 # Local-only: the former GitHub benchmarks workflow has been removed.
 
@@ -79,15 +79,15 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 if [ "$QUICK" -eq 1 ]; then
-    export CTERM_BENCH_SAMPLE_SIZE=10
-    export CTERM_BENCH_WARMUP_SECS=1
-    export CTERM_BENCH_MEASUREMENT_SECS=1
+    export CTRM_BENCH_SAMPLE_SIZE=10
+    export CTRM_BENCH_WARMUP_SECS=1
+    export CTRM_BENCH_MEASUREMENT_SECS=1
 fi
 
 if [ "$MODE" = "mint" ]; then
     for bench in $BENCHES; do
         # shellcheck disable=SC2086
-        cargo bench -p cterm-core --bench "$bench" -- "$@" --save-baseline "$BASELINE"
+        cargo bench -p ctrm-core --bench "$bench" -- "$@" --save-baseline "$BASELINE"
     done
     cat <<EOF
 Minted baseline '$BASELINE' under target/criterion/ (gitignored, host-local).
@@ -120,7 +120,7 @@ trap 'rm -f "$MARKER"' EXIT
 
 for bench in $BENCHES; do
     # shellcheck disable=SC2086
-    cargo bench -p cterm-core --bench "$bench" -- "$@" --baseline "$BASELINE"
+    cargo bench -p ctrm-core --bench "$bench" -- "$@" --baseline "$BASELINE"
 done
 
 export GATE_BASELINE="$BASELINE" GATE_THRESHOLD_PCT="$THRESHOLD_PCT" GATE_CEILINGS="$CEILINGS" GATE_MARKER="$MARKER"

@@ -17,17 +17,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # The staging-security tests create tempdirs via tempfile, which honors the
-# process umask. A 002 umask yields group-writable tempdirs that cterm's
+# process umask. A 002 umask yields group-writable tempdirs that ctrm's
 # fail-closed sticky-bit check (validate_shared_parent) correctly refuses, so
 # run with the 022 default CI uses.
 umask 022
 
-cargo test -p cterm-core --lib kitty_documented_wire
-cargo test -p cterm-core --lib kitty_live_corpus
-cargo test -p cterm-app --lib kitty_documented_wire
-cargo test -p cterm-app --lib kitty_live
-cargo test -p cterm-app --lib kitty_transfer_consent
-cargo test -p cterm-app --lib bypass
+cargo test -p ctrm-core --lib kitty_documented_wire
+cargo test -p ctrm-core --lib kitty_live_corpus
+cargo test -p ctrm-app --lib kitty_documented_wire
+cargo test -p ctrm-app --lib kitty_live
+cargo test -p ctrm-app --lib kitty_transfer_consent
+cargo test -p ctrm-app --lib bypass
 
 if command -v kitty >/dev/null 2>&1; then
     cat <<'EOF'

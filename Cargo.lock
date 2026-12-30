@@ -650,27 +650,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm"
-version = "0.2.0"
+name = "ctrm"
+version = "0.3.0"
 dependencies = [
- "cterm-cocoa",
- "cterm-gtk",
- "cterm-win32",
+ "ctrm-cocoa",
+ "ctrm-gtk",
+ "ctrm-win32",
 ]
 
 [[package]]
-name = "cterm-app"
-version = "0.2.0"
+name = "ctrm-app"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
  "cap-std 4.0.3",
  "clap",
- "cterm-client",
- "cterm-core",
- "cterm-plugin-api",
- "cterm-proto",
- "cterm-ui",
+ "ctrm-client",
+ "ctrm-core",
+ "ctrm-plugin-api",
+ "ctrm-proto",
+ "ctrm-ui",
  "directories",
  "env_logger",
  "flate2",
@@ -703,11 +703,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-client"
-version = "0.2.0"
+name = "ctrm-client"
+version = "0.3.0"
 dependencies = [
- "cterm-core",
- "cterm-proto",
+ "ctrm-core",
+ "ctrm-proto",
  "env_logger",
  "getrandom 0.4.4",
  "hyper-util",
@@ -724,17 +724,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-cocoa"
-version = "0.2.0"
+name = "ctrm-cocoa"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "block2",
  "clap",
- "cterm-app",
- "cterm-client",
- "cterm-core",
- "cterm-proto",
- "cterm-ui",
+ "ctrm-app",
+ "ctrm-client",
+ "ctrm-core",
+ "ctrm-proto",
+ "ctrm-ui",
  "dispatch2",
  "env_logger",
  "futures",
@@ -755,8 +755,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-core"
-version = "0.2.0"
+name = "ctrm-core"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -790,16 +790,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-gtk"
-version = "0.2.0"
+name = "ctrm-gtk"
+version = "0.3.0"
 dependencies = [
  "cairo-rs",
  "clap",
- "cterm-app",
- "cterm-client",
- "cterm-core",
- "cterm-proto",
- "cterm-ui",
+ "ctrm-app",
+ "ctrm-client",
+ "ctrm-core",
+ "ctrm-proto",
+ "ctrm-ui",
  "env_logger",
  "futures",
  "gdk4",
@@ -819,15 +819,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-headless"
-version = "0.2.0"
+name = "ctrm-headless"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
- "cterm-app",
- "cterm-client",
- "cterm-core",
- "cterm-proto",
+ "ctrm-app",
+ "ctrm-client",
+ "ctrm-core",
+ "ctrm-proto",
  "directories",
  "env_logger",
  "futures",
@@ -850,8 +850,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-plugin-api"
-version = "0.2.0"
+name = "ctrm-plugin-api"
+version = "0.3.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -864,12 +864,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-plugin-host"
-version = "0.2.0"
+name = "ctrm-plugin-host"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
- "cterm-plugin-api",
+ "ctrm-plugin-api",
  "tempfile",
  "thiserror 2.0.27",
  "wasmi",
@@ -878,10 +878,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-proto"
-version = "0.2.0"
+name = "ctrm-proto"
+version = "0.3.0"
 dependencies = [
- "cterm-core",
+ "ctrm-core",
  "hmac",
  "libc",
  "prost",
@@ -896,26 +896,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "cterm-ui"
-version = "0.2.0"
+name = "ctrm-ui"
+version = "0.3.0"
 dependencies = [
  "bitflags 2.13.3",
- "cterm-core",
+ "ctrm-core",
  "serde",
  "thiserror 2.0.27",
  "tiny-skia",
 ]
 
 [[package]]
-name = "cterm-win32"
-version = "0.2.0"
+name = "ctrm-win32"
+version = "0.3.0"
 dependencies = [
  "clap",
- "cterm-app",
- "cterm-client",
- "cterm-core",
- "cterm-proto",
- "cterm-ui",
+ "ctrm-app",
+ "ctrm-client",
+ "ctrm-core",
+ "ctrm-proto",
+ "ctrm-ui",
  "env_logger",
  "futures",
  "image",

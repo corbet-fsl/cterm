@@ -18,10 +18,10 @@
 
   <!-- Prompt line 2 -->
   <text x="80" y="470" font-family="Monaco, Menlo, monospace" font-size="72" font-weight="bold" fill="#10B981">$</text>
-  <text x="148" y="470" font-family="Monaco, Menlo, monospace" font-size="72" fill="#CDD6F4">cterm &#x2d;&#x2d;version</text>
+  <text x="148" y="470" font-family="Monaco, Menlo, monospace" font-size="72" fill="#CDD6F4">ctrm &#x2d;&#x2d;version</text>
 
   <!-- Output line 2 (version in orange) -->
-  <text x="80" y="570" font-family="Monaco, Menlo, monospace" font-size="72" fill="#F59E0B">cterm {{VERSION}}</text>
+  <text x="80" y="570" font-family="Monaco, Menlo, monospace" font-size="72" fill="#F59E0B">ctrm {{VERSION}}</text>
 
   <!-- Current prompt with cursor -->
   <text x="80" y="700" font-family="Monaco, Menlo, monospace" font-size="72" font-weight="bold" fill="#10B981">$</text>

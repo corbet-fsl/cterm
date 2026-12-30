@@ -42,10 +42,10 @@
 
   <!-- Prompt line 2 -->
   <text x="140" y="440" font-family="Consolas, Monaco, monospace" font-size="56" font-weight="bold" fill="#10B981">&gt;</text>
-  <text x="200" y="440" font-family="Consolas, Monaco, monospace" font-size="56" fill="#CDD6F4">cterm &#x2d;&#x2d;version</text>
+  <text x="200" y="440" font-family="Consolas, Monaco, monospace" font-size="56" fill="#CDD6F4">ctrm &#x2d;&#x2d;version</text>
 
   <!-- Output line 2 -->
-  <text x="140" y="520" font-family="Consolas, Monaco, monospace" font-size="56" fill="#F59E0B">cterm {{VERSION}}</text>
+  <text x="140" y="520" font-family="Consolas, Monaco, monospace" font-size="56" fill="#F59E0B">ctrm {{VERSION}}</text>
 
   <!-- Current prompt with cursor -->
   <text x="140" y="620" font-family="Consolas, Monaco, monospace" font-size="56" font-weight="bold" fill="#10B981">&gt;</text>

@@ -1,8 +1,8 @@
-# Windows UI automation test for cterm
+# Windows UI automation test for ctrm
 # Launches the app, types commands, takes screenshots, and closes
 
 param(
-    [string]$CtermPath = "target\debug\cterm.exe",
+    [string]$CtrmPath = "target\debug\ctrm.exe",
     [string]$OutputDir = "test_output"
 )
 
@@ -21,7 +21,7 @@ function Log {
     "$timestamp - $Message" | Tee-Object -FilePath $LogFile -Append
 }
 
-function Wait-ForCtermLog {
+function Wait-ForCtrmLog {
     param(
         [string]$Pattern,
         [int]$TimeoutSeconds = 10
@@ -29,26 +29,26 @@ function Wait-ForCtermLog {
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        if ((Test-Path $env:CTERM_LOG_FILE) -and
-            (Select-String -Path $env:CTERM_LOG_FILE -Pattern $Pattern -Quiet)) {
+        if ((Test-Path $env:CTRM_LOG_FILE) -and
+            (Select-String -Path $env:CTRM_LOG_FILE -Pattern $Pattern -Quiet)) {
             return
         }
         Start-Sleep -Milliseconds 100
     }
-    throw "Timed out waiting for cterm log pattern: $Pattern"
+    throw "Timed out waiting for ctrm log pattern: $Pattern"
 }
 
-function Get-CtermLogMatchCount {
+function Get-CtrmLogMatchCount {
     param([string]$Pattern)
-    if (-not (Test-Path $env:CTERM_LOG_FILE)) {
+    if (-not (Test-Path $env:CTRM_LOG_FILE)) {
         return 0
     }
     return @(
-        Select-String -Path $env:CTERM_LOG_FILE -Pattern $Pattern -AllMatches
+        Select-String -Path $env:CTRM_LOG_FILE -Pattern $Pattern -AllMatches
     ).Count
 }
 
-function Wait-ForCtermLogCount {
+function Wait-ForCtrmLogCount {
     param(
         [string]$Pattern,
         [int]$Minimum,
@@ -57,12 +57,12 @@ function Wait-ForCtermLogCount {
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        if ((Get-CtermLogMatchCount -Pattern $Pattern) -ge $Minimum) {
+        if ((Get-CtrmLogMatchCount -Pattern $Pattern) -ge $Minimum) {
             return
         }
         Start-Sleep -Milliseconds 100
     }
-    throw "Timed out waiting for $Minimum cterm log matches: $Pattern"
+    throw "Timed out waiting for $Minimum ctrm log matches: $Pattern"
 }
 
 function Wait-ForFileText {
@@ -298,25 +298,25 @@ function Normalize-TestPath {
     return [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
 }
 
-Log "=== cterm UI Automation Test ==="
-Log "Executable: $CtermPath"
+Log "=== ctrm UI Automation Test ==="
+Log "Executable: $CtrmPath"
 
 # Check if executable exists
-if (-not (Test-Path $CtermPath)) {
-    Log "ERROR: cterm.exe not found at $CtermPath"
-    throw "cterm.exe not found at $CtermPath"
+if (-not (Test-Path $CtrmPath)) {
+    Log "ERROR: ctrm.exe not found at $CtrmPath"
+    throw "ctrm.exe not found at $CtrmPath"
 }
 
 $roamingAppData = [System.Environment]::GetFolderPath(
     [System.Environment+SpecialFolder]::ApplicationData
 )
-$configDir = Join-Path $roamingAppData "cterm\cterm\config"
+$configDir = Join-Path $roamingAppData "ctrm\ctrm\config"
 $configPath = Join-Path $configDir "config.toml"
 $shortcutsPath = Join-Path $configDir "shortcuts_windows.toml"
 $localAppData = [System.Environment]::GetFolderPath(
     [System.Environment+SpecialFolder]::LocalApplicationData
 )
-$pluginDataDir = Join-Path $localAppData "cterm\cterm\data"
+$pluginDataDir = Join-Path $localAppData "ctrm\ctrm\data"
 $pluginDir = Join-Path $pluginDataDir "plugins\org.example.ui"
 $pluginGrantPath = Join-Path $pluginDataDir "plugin-grants.toml"
 $pluginBackupDir = Join-Path $OutputDir "plugin-backup"
@@ -351,13 +351,13 @@ id = "new-tab"
 title = "Open Test Tab"
 
 [capabilities.invoke-actions]
-allow = ["cterm:new-tab"]
+allow = ["ctrm:new-tab"]
 '@
 [System.IO.File]::WriteAllText(
-    (Join-Path $pluginDir "cterm-plugin.toml"),
+    (Join-Path $pluginDir "ctrm-plugin.toml"),
     $pluginManifest
 )
-$pluginFixture = Join-Path $PSScriptRoot "..\crates\cterm-plugin-host\tests\fixtures\ui_new_tab.wasm.base64"
+$pluginFixture = Join-Path $PSScriptRoot "..\crates\ctrm-plugin-host\tests\fixtures\ui_new_tab.wasm.base64"
 $pluginWasm = [Convert]::FromBase64String(
     ([System.IO.File]::ReadAllText($pluginFixture)).Trim()
 )
@@ -377,7 +377,7 @@ $shortcutsContent = @'
 [[tools]]
 name = "Record Active CWD"
 command = "powershell.exe"
-args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[System.IO.File]::WriteAllText($env:CTERM_UI_TOOL_MARKER, (Get-Location).Path)"]
+args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[System.IO.File]::WriteAllText($env:CTRM_UI_TOOL_MARKER, (Get-Location).Path)"]
 '@
 [System.IO.File]::WriteAllText($configPath, $configContent)
 [System.IO.File]::WriteAllText($shortcutsPath, $shortcutsContent)
@@ -386,15 +386,15 @@ $activeCwdMarker = Join-Path $OutputDir "active-terminal-cwd.txt"
 $toolCwdMarker = Join-Path $OutputDir "configured-tool-cwd.txt"
 [System.IO.File]::Delete($activeCwdMarker)
 [System.IO.File]::Delete($toolCwdMarker)
-$env:CTERM_UI_TOOL_MARKER = $toolCwdMarker
+$env:CTRM_UI_TOOL_MARKER = $toolCwdMarker
 
 # Set environment for logging
 $env:RUST_LOG = "debug"
-$env:CTERM_LOG_FILE = Join-Path $OutputDir "cterm.log"
-[System.IO.File]::Delete($env:CTERM_LOG_FILE)
+$env:CTRM_LOG_FILE = Join-Path $OutputDir "ctrm.log"
+[System.IO.File]::Delete($env:CTRM_LOG_FILE)
 
-Log "Starting cterm..."
-$process = Start-Process -FilePath $CtermPath -PassThru
+Log "Starting ctrm..."
+$process = Start-Process -FilePath $CtrmPath -PassThru
 
 Log "Process started with PID: $($process.Id)"
 
@@ -424,10 +424,10 @@ if ($hwnd -eq [System.IntPtr]::Zero) {
         $process.Kill()
     }
 
-    # Copy cterm log if exists
-    if (Test-Path $env:CTERM_LOG_FILE) {
-        Log "cterm log contents:"
-        Get-Content $env:CTERM_LOG_FILE | ForEach-Object { Log "  $_" }
+    # Copy ctrm log if exists
+    if (Test-Path $env:CTRM_LOG_FILE) {
+        Log "ctrm log contents:"
+        Get-Content $env:CTRM_LOG_FILE | ForEach-Object { Log "  $_" }
     }
 
     throw "Window not found after $maxAttempts attempts"
@@ -438,7 +438,7 @@ Log "Window found: $hwnd"
 # Bring window to foreground
 [User32]::SetForegroundWindow($hwnd) | Out-Null
 Start-Sleep -Seconds 1
-Wait-ForCtermLog -Pattern "Pane source .* attached to daemon session"
+Wait-ForCtrmLog -Pattern "Pane source .* attached to daemon session"
 
 # Take initial screenshot
 Take-Screenshot -Name "01_startup" -Hwnd $hwnd
@@ -462,7 +462,7 @@ Log "Active terminal CWD verified: $activeCwd"
 # not merely that ToolShortcutEntry can spawn a process in isolation.
 $menuBar = [User32]::GetMenu($hwnd)
 if ($menuBar -eq [System.IntPtr]::Zero) {
-    throw "cterm window has no native menu bar"
+    throw "ctrm window has no native menu bar"
 }
 $toolsMenu = Find-SubmenuByLabel -Menu $menuBar -ExpectedLabel "Tools"
 if ($toolsMenu -eq [System.IntPtr]::Zero) {
@@ -481,7 +481,7 @@ if (-not [User32]::PostMessage(
 )) {
     throw "Failed to dispatch configured tool command ID $toolCommandId"
 }
-Wait-ForCtermLog -Pattern "Launched configured tool 'Record Active CWD' in"
+Wait-ForCtrmLog -Pattern "Launched configured tool 'Record Active CWD' in"
 $toolCwd = Normalize-TestPath (Wait-ForFileText -Path $toolCwdMarker)
 if (-not [string]::Equals($toolCwd, $activeCwd, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Configured tool CWD mismatch: active terminal '$activeCwd', tool '$toolCwd'"
@@ -493,7 +493,7 @@ if ($pluginsMenu -eq [System.IntPtr]::Zero) {
     throw "Plugins submenu is missing from the native Tools menu"
 }
 $pluginCommandId = Find-MenuCommandByLabel -Menu $pluginsMenu -ExpectedLabel "UI Test Plugin — Open Test Tab"
-$attachCountBefore = Get-CtermLogMatchCount -Pattern "Pane source .* attached to daemon session"
+$attachCountBefore = Get-CtrmLogMatchCount -Pattern "Pane source .* attached to daemon session"
 Log "Invoking plugin through native command ID $pluginCommandId..."
 if (-not [User32]::PostMessage(
     $hwnd,
@@ -528,7 +528,7 @@ $promptText = [User32]::GetDescendantText($pluginDialog)
 if (-not $promptText.Contains("UI Test Plugin (org.example.ui)")) {
     throw "Plugin identity is absent from native prompt: $promptText"
 }
-if (-not $promptText.Contains("cterm:new-tab (new)")) {
+if (-not $promptText.Contains("ctrm:new-tab (new)")) {
     throw "Exact new action is absent from native prompt: $promptText"
 }
 $yesButton = [User32]::GetDlgItem($pluginDialog, 6)
@@ -540,7 +540,7 @@ if ($yesButton -eq [System.IntPtr]::Zero -or -not [User32]::PostMessage(
 )) {
     throw "Could not accept the native plugin approval dialog"
 }
-Wait-ForCtermLogCount -Pattern "Pane source .* attached to daemon session" -Minimum ($attachCountBefore + 1)
+Wait-ForCtrmLogCount -Pattern "Pane source .* attached to daemon session" -Minimum ($attachCountBefore + 1)
 if (-not (Test-Path $pluginGrantPath) -or
     -not (Select-String -Path $pluginGrantPath -SimpleMatch 'plugin = "org.example.ui"' -Quiet)) {
     throw "Accepted native plugin prompt did not persist its exact local grant"
@@ -595,32 +595,32 @@ Take-Screenshot -Name "05_new_tab" -Hwnd $hwnd
 # retained as a visual artifact but is not the pass/fail oracle.
 Log "Testing Ctrl+Shift+Backslash (horizontal split)..."
 [System.Windows.Forms.SendKeys]::SendWait("^+\")
-Wait-ForCtermLog -Pattern "Split tab .*Horizontal"
+Wait-ForCtrmLog -Pattern "Split tab .*Horizontal"
 Take-Screenshot -Name "06_split_pane" -Hwnd $hwnd
 
 Log "Testing Ctrl+Shift+Minus (vertical split)..."
 [System.Windows.Forms.SendKeys]::SendWait("^+-")
-Wait-ForCtermLog -Pattern "Split tab .*Vertical"
+Wait-ForCtrmLog -Pattern "Split tab .*Vertical"
 
 Log "Testing Ctrl+Alt+Up (directional pane focus)..."
 [System.Windows.Forms.SendKeys]::SendWait("^%{UP}")
-Wait-ForCtermLog -Pattern "Focused pane .*Up"
+Wait-ForCtrmLog -Pattern "Focused pane .*Up"
 
 Log "Testing Ctrl+Alt+Shift+Left (pane resize)..."
 [System.Windows.Forms.SendKeys]::SendWait("^%+{LEFT}")
-Wait-ForCtermLog -Pattern "Resized pane .*Left"
+Wait-ForCtrmLog -Pattern "Resized pane .*Left"
 
 Log "Testing Ctrl+Shift+Enter (pane zoom)..."
 [System.Windows.Forms.SendKeys]::SendWait("^+{ENTER}")
-Wait-ForCtermLog -Pattern "Pane zoom true"
+Wait-ForCtrmLog -Pattern "Pane zoom true"
 
 Log "Testing Ctrl+Shift+Enter (unzoom)..."
 [System.Windows.Forms.SendKeys]::SendWait("^+{ENTER}")
-Wait-ForCtermLog -Pattern "Pane zoom false"
+Wait-ForCtrmLog -Pattern "Pane zoom false"
 
 Log "Testing Ctrl+Shift+Delete (close pane)..."
 [System.Windows.Forms.SendKeys]::SendWait("^+{DELETE}")
-Wait-ForCtermLog -Pattern "Closed pane"
+Wait-ForCtrmLog -Pattern "Closed pane"
 Take-Screenshot -Name "07_closed_pane" -Hwnd $hwnd
 
 # Close the window
@@ -637,11 +637,11 @@ if (-not $exited) {
 
 Log "Process exited with code: $($process.ExitCode)"
 
-# Copy cterm log
-if (Test-Path $env:CTERM_LOG_FILE) {
+# Copy ctrm log
+if (Test-Path $env:CTRM_LOG_FILE) {
     Log ""
-    Log "=== cterm application log ==="
-    Get-Content $env:CTERM_LOG_FILE | ForEach-Object { Log $_ }
+    Log "=== ctrm application log ==="
+    Get-Content $env:CTRM_LOG_FILE | ForEach-Object { Log $_ }
 }
 
 Log ""
@@ -684,7 +684,7 @@ Get-ChildItem $OutputDir -Filter "*.png" | ForEach-Object { Log "  - $($_.Name)"
     } elseif (Test-Path -LiteralPath $pluginGrantPath) {
         [System.IO.File]::Delete($pluginGrantPath)
     }
-    Remove-Item Env:\CTERM_UI_TOOL_MARKER -ErrorAction SilentlyContinue
+    Remove-Item Env:\CTRM_UI_TOOL_MARKER -ErrorAction SilentlyContinue
 }
 
 exit 0

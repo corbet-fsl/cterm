@@ -4,7 +4,7 @@ Candidate features gathered from a survey of the terminal landscape
 (Kitty through 0.48.x, Ghostty 1.2/1.3, WezTerm, Contour, foot, iTerm2,
 URxvt, Alacritty, Ghostty-source tooling, plus new cross-terminal
 proposals such as bracketed-paste MIME mode and OSC 133 extensions),
-de-duplicated against what cterm already ships (ligatures, scrollbar
+de-duplicated against what ctrm already ships (ligatures, scrollbar
 overlay, DECSET 5522 paste events, Kitty keyboard/graphics/DnD/transfer
 support, and the rest of `README.md`).
 
@@ -14,7 +14,7 @@ evidence discipline as `parity.md`: headless behavioral tests first,
 live differentials where a peer exists, native/compositor verification
 where only real backends prove it.
 
-| # | Feature | Source / Standard | Status in cterm | Value | Effort |
+| # | Feature | Source / Standard | Status in ctrm | Value | Effort |
 |---|---|---|---|---|---|
 | 1 | Hints mode (keyboard selection of URLs/files/words as overlay) | kitty hints, WezTerm QuickSelect | Done on GTK (URL + path labels, open/copy/paste); words, OSC 8 links and Cocoa/Win32 overlays open | High — core mouseless workflow | Medium |
 | 2 | OSC 133 `click-events` + `cl=line` (click into active prompt moves cursor) | Ghostty 1.3, Fish 4.1+, Nushell, semantic-prompts proposal | Core done (`click_events=1&#124;2`, `special_key=1`, prompt detection, arrow-walk; `cl=line` needs the proposal text); native mouse-hook wiring open | High — felt daily, shells already support it | Small–Medium |
@@ -35,7 +35,7 @@ where only real backends prove it.
 | 17 | CVE hardening audit (invalid PNG-direct, invalid compose offsets) | Kitty CVE-2026-33633/33642 | Done (garbage-as-PNG, lying IHDR dimensions, hostile compose offsets incl. unknown images: all fail closed, no panic, image store stays consistent) | Security — proven explicitly | Small |
 
 Deliberately excluded: remote-control execution (fail-closed by security
-decision), a WezTerm-style Lua multiplexer layer (cterm's daemon
+decision), a WezTerm-style Lua multiplexer layer (ctrm's daemon
 architecture already owns session persistence; Lua scripting itself is
 deferred), AppleScript/platform-only integrations.
 
@@ -70,7 +70,7 @@ blocked on hardware or providers.
   Cocoa (`NSWindow.alphaValue`) and Win32 (layered windows) are
   implementable but need macOS/Windows verification. Open question: which
   slot drives the window (slot 1? active-slot convention?) — Kitty ties
-  slots to its own compositor pipeline, so this needs a cterm-side
+  slots to its own compositor pipeline, so this needs a ctrm-side
   decision, not just copying.
 - **#9 follow-up: animated APNG/WebP playback + ICC conversion.**
   First frames decode today. Full animation needs multi-frame decode
@@ -78,4 +78,4 @@ blocked on hardware or providers.
   library choice (pure-Rust `qcms` vs system lcms2) — dependency decision.
 - **#1 follow-up: hints beyond GTK URLs and paths.** Open: word and OSC 8
   hyperlink candidates, relative paths, and overlays for Cocoa/Win32 on the
-  shared `cterm_core::hints` session and open check.
+  shared `ctrm_core::hints` session and open check.

@@ -1,4 +1,4 @@
 #!/bin/sh
 set -e
 cargo build --release
-exec ./target/release/cterm
+exec ./target/release/ctrm

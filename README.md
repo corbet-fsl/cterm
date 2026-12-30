@@ -1,6 +1,6 @@
-# cterm
+# ctrm
 
-A high-performance, customizable terminal emulator built in Rust. cterm uses native AppKit/CoreGraphics on macOS, Win32/Direct2D on Windows, and GTK4 on Wayland for Linux. X11 is intentionally not a supported Linux backend.
+A high-performance, customizable terminal emulator built in Rust. ctrm uses native AppKit/CoreGraphics on macOS, Win32/Direct2D on Windows, and GTK4 on Wayland for Linux. X11 is intentionally not a supported Linux backend.
 
 The evidence-backed status of the foot and Kitty compatibility work is tracked
 in the living [parity inventory](docs/parity.md).
@@ -40,8 +40,8 @@ in the living [parity inventory](docs/parity.md).
 
 ### System Integration
 - **Native PTY**: Cross-platform PTY implementation (Unix openpty, Windows ConPTY)
-- **Daemon Architecture**: Terminal sessions live in the `ctermd` daemon and survive UI restarts, upgrades, and crashes
-- **Seamless Upgrades**: Update cterm without losing terminal sessions - daemon keeps sessions alive across restarts
+- **Daemon Architecture**: Terminal sessions live in the `ctrmd` daemon and survive UI restarts, upgrades, and crashes
+- **Seamless Upgrades**: Update ctrm without losing terminal sessions - daemon keeps sessions alive across restarts
 - **Auto-Update**: Built-in update checker with Forgejo releases integration and release notes display
 - **Debug Log Viewer**: In-app log viewer for troubleshooting (Windows)
 
@@ -67,9 +67,9 @@ include or test an X11 fallback.
 
 There are no releases yet. Build from source, as described below.
 
-On Linux x86_64, release archives bundle `ctermd` and `cterm-plugin-host` as
+On Linux x86_64, release archives bundle `ctrmd` and `ctrm-plugin-host` as
 statically linked musl binaries (no runtime shared-library dependencies).
-`cterm` is dynamically linked against `/lib64/ld-linux-x86-64.so.2` and
+`ctrm` is dynamically linked against `/lib64/ld-linux-x86-64.so.2` and
 requires at least **glibc 2.39**, **GTK 4.0** (`libgtk-4.so.1`),
 **libadwaita 1.0** (`libadwaita-1.so.0`), and a Wayland compositor (along with
 matching Pango 1.46+, Cairo, GLib/GIO 2.66+, and `libgcc_s`).
@@ -129,18 +129,18 @@ cargo build --release
 cargo run --release
 ```
 
-The binary will be at `target/release/cterm`.
+The binary will be at `target/release/ctrm`.
 
 ### Launching a command
 
 `--execute` starts an executable directly. Arguments after the command are
-passed as a trailing argument vector; cterm does not join them into a shell
+passed as a trailing argument vector; ctrm does not join them into a shell
 command line. The command contract is UTF-8; each accepted value remains a
 distinct argv element.
 
 ```bash
-cterm --execute my-tui -- --profile "Jane Doe" --literal-flag
-cterm --directory ./workspace --env MODE=review --env COLOR=always \
+ctrm --execute my-tui -- --profile "Jane Doe" --literal-flag
+ctrm --directory ./workspace --env MODE=review --env COLOR=always \
   --execute my-tui -- input.json
 ```
 
@@ -154,11 +154,11 @@ the initial native window.
 
 By default (`on_window_close = "keep"`), closing a window (window-manager close,
 **File → Close Window**, or **Quit**) detaches instead of ending its shells on
-Linux (GTK), macOS (Cocoa), and Windows (Win32). The next `cterm` start
+Linux (GTK), macOS (Cocoa), and Windows (Win32). The next `ctrm` start
 reattaches to every running unattached shell (preserving tabs, splits, and
 titles) without stealing or duplicating sessions another window is showing.
 There is no timeout and no automatic killing; exiting the shell or closing a tab
-or pane ends that shell, and `ctermd` exits once its last shell ends.
+or pane ends that shell, and `ctrmd` exits once its last shell ends.
 
 Use **File → Close Window and End Its Shells** to end a window's shells right
 away (it asks only when a program is still running in one), or set
@@ -166,26 +166,26 @@ away (it asks only when a program is still running in one), or set
 Manage running shells without a window (for example over SSH) via:
 
 ```bash
-cterm sessions list          # or ctermd sessions list
-cterm sessions list --json   # machine-readable output
-cterm sessions end <id>      # full ID or unique prefix
-cterm sessions end --all     # end every session on the daemon
+ctrm sessions list          # or ctrmd sessions list
+ctrm sessions list --json   # machine-readable output
+ctrm sessions end <id>      # full ID or unique prefix
+ctrm sessions end --all     # end every session on the daemon
 ```
 
 On GTK and Win32, **File → Sessions → Running Shells...** lists running shells
 with an **End** button.
 
-**Linux logout and compositor restart:** `ctermd` has no Wayland connection, so
+**Linux logout and compositor restart:** `ctrmd` has no Wayland connection, so
 it and its shells survive a plain compositor restart when the compositor does
-not tear down `ctermd`'s cgroup; the next `cterm` start reattaches to them. If a
-systemd-managed compositor unit owns `cterm`'s cgroup with
-`KillMode=control-group`, stopping that unit stops `ctermd` too. On logout,
-`ctermd` runs inside the login session rather than as a separate user service:
+not tear down `ctrmd`'s cgroup; the next `ctrm` start reattaches to them. If a
+systemd-managed compositor unit owns `ctrm`'s cgroup with
+`KillMode=control-group`, stopping that unit stops `ctrmd` too. On logout,
+`ctrmd` runs inside the login session rather than as a separate user service:
 with `systemd-logind` `KillUserProcesses=yes` it and its shells are killed at
 logout; even with `KillUserProcesses=no`, when your last login session ends
 without user lingering (`loginctl enable-linger`), `systemd-logind` removes
 `$XDG_RUNTIME_DIR` and deletes the default socket
-(`$XDG_RUNTIME_DIR/cterm/ctermd.sock`), so new clients cannot reconnect unless
+(`$XDG_RUNTIME_DIR/ctrm/ctrmd.sock`), so new clients cannot reconnect unless
 lingering is enabled or `--listen` places the socket outside `$XDG_RUNTIME_DIR`.
 
 ### Managed product mode
@@ -193,20 +193,20 @@ lingering is enabled or `--listen` places the socket outside `$XDG_RUNTIME_DIR`.
 Embedding packages can opt into a fail-closed, isolated runtime contract:
 
 ```bash
-cterm --managed \
+ctrm --managed \
   --config-dir /absolute/product/config \
-  --daemon-socket /absolute/product/run/ctermd.sock \
+  --daemon-socket /absolute/product/run/ctrmd.sock \
   --daemon-identity product-alpha \
-  --daemon-executable ctermd \
+  --daemon-executable ctrmd \
   --execute product-tui -- --profile default
 ```
 
-`--daemon-executable` is resolved relative to the cterm UI executable and must
+`--daemon-executable` is resolved relative to the ctrm UI executable and must
 stay inside that directory tree. Managed mode never searches `PATH`, requires
 the daemon identity, protocol, and package version to match exactly, always
-creates a fresh session, and removes cterm's upstream update actions. On
+creates a fresh session, and removes ctrm's upstream update actions. On
 Windows, `--daemon-socket` is an exact named-pipe path such as
-`\\.\pipe\product-ctermd-user`; ctermd rejects remote pipe clients. A per-user
+`\\.\pipe\product-ctrmd-user`; ctrmd rejects remote pipe clients. A per-user
 pipe name prevents accidental collisions but is not an authorization secret;
 Windows still applies the launching process token's default pipe DACL.
 
@@ -216,10 +216,10 @@ Kitty file transfers always prompt out of the box. For one explicitly
 opted-in transfer, authorize it from inside the same terminal session first:
 
 ```bash
-cterm transfer --allow-once --session <id>                # next transfer skips one dialog
-cterm transfer --allow-once --session <id> --transfer-id <tid>  # or bind one exact transfer
-cterm transfer --list --session <id>                      # audit what is armed
-cterm transfer --revoke --session <id> [--transfer-id <tid>]    # revoke before use
+ctrm transfer --allow-once --session <id>                # next transfer skips one dialog
+ctrm transfer --allow-once --session <id> --transfer-id <tid>  # or bind one exact transfer
+ctrm transfer --list --session <id>                      # audit what is armed
+ctrm transfer --revoke --session <id> [--transfer-id <tid>]    # revoke before use
 ```
 
 Each mint is single-use, dies with the session, never survives daemon
@@ -230,9 +230,9 @@ decided policy.
 ## Configuration
 
 Configuration files are stored in platform-specific locations:
-- **Linux**: `~/.config/cterm/`
-- **macOS**: `~/Library/Application Support/com.cterm.terminal/`
-- **Windows**: `%APPDATA%\cterm\`
+- **Linux**: `~/.config/ctrm/`
+- **macOS**: `~/Library/Application Support/com.ctrm.terminal/`
+- **Windows**: `%APPDATA%\ctrm\`
 
 See [docs/configuration.md](docs/configuration.md) for detailed configuration options.
 
@@ -476,7 +476,7 @@ capability reply advertises exactly that wired set (see
 Delivery uses GApplication notifications on Linux, UserNotifications.framework
 on macOS, and native shell notification balloons on Windows. Identified
 notifications can be replaced or closed on all three frontends through the
-shared `cterm-core::notifications` state machine, and activation/dismissal
+shared `ctrm-core::notifications` state machine, and activation/dismissal
 reports travel back through the issuing pane's PTY. macOS asks for
 notification permission on first application startup.
 
@@ -490,7 +490,7 @@ notification permission on first application startup.
 
 ### Supported Theme and Visibility Reports
 
-cterm follows foot's native-state reporting extension. `CSI ? 996 n` reports a
+ctrm follows foot's native-state reporting extension. `CSI ? 996 n` reports a
 dark or light frontend as `CSI ? 997 ; 1 n` or `CSI ? 997 ; 2 n`; `CSI ? 998 n`
 reports a visible or hidden/minimized window as `CSI ? 999 ; 1 n` or
 `CSI ? 999 ; 2 n`. DEC private modes 2031 and 2033 enable change reports and
@@ -513,7 +513,7 @@ page, and preserve the cursor position.
 
 ### Sixel Graphics
 
-cterm supports DEC Sixel graphics for inline image display:
+ctrm supports DEC Sixel graphics for inline image display:
 - Full color palette support (up to 1024 colors)
 - RGB and DEC HLS color definitions
 - DEC pixel-aspect ratios and raster attributes (`Pan`, `Pad`, `Ph`, `Pv`)
@@ -529,7 +529,7 @@ cterm supports DEC Sixel graphics for inline image display:
 
 ### Enhanced keyboard events
 
-cterm implements all five kitty progressive keyboard flags: disambiguated keys,
+ctrm implements all five kitty progressive keyboard flags: disambiguated keys,
 press/repeat/release events, alternate keys, all-key reporting, and associated
 text. GTK/Wayland, AppKit, and Win32 provide native layout, physical-key,
 modifier, dead-key, and IME data to the shared Rust encoder. Main and alternate
@@ -537,7 +537,7 @@ screens keep independent flag stacks.
 
 ### Kitty Graphics Protocol
 
-cterm accepts bounded Kitty APC graphics commands through the same shared RGBA
+ctrm accepts bounded Kitty APC graphics commands through the same shared RGBA
 pipeline used by Sixel and iTerm2 images. The first implementation tranche
 supports direct, regular-file, and secure temporary-file transfers; raw RGB,
 RGBA, and PNG images; zlib compression; chunked uploads; support queries;
@@ -606,7 +606,7 @@ consent dialogs with exact token, expiry, pane/session cancellation, and
 reconnect replay semantics; the daemon refuses relaunch while any transfer
 actor is pending, queued, staged, or draining. Authorization bypass policy,
 native prompt interaction automation, and Kitty differential tests remain open
-and are tracked in the [parity inventory](docs/parity.md); cterm does not
+and are tracked in the [parity inventory](docs/parity.md); ctrm does not
 advertise the protocol as complete yet.
 
 ### Kitty Multiple Cursors
@@ -642,7 +642,7 @@ img2sixel image.png
 
 ### iTerm2 Graphics Protocol (OSC 1337)
 
-cterm supports iTerm2's inline image protocol for displaying PNG, JPEG, GIF, WebP, and NetPBM images:
+ctrm supports iTerm2's inline image protocol for displaying PNG, JPEG, GIF, WebP, and NetPBM images:
 - Inline image display with `inline=1`
 - File transfer with `inline=0` (shows notification bar with Save/Save As/Discard)
 - Streaming file transfer support for large files (spills to disk when >1MB)
@@ -663,7 +663,7 @@ printf '\033]1337;File=name='$(echo -n "test.bin" | base64)':'$(base64 < file.bi
 
 ### DRCS (Soft Fonts)
 
-cterm supports DECDLD (DEC Download) for custom character sets:
+ctrm supports DECDLD (DEC Download) for custom character sets:
 - Define custom glyphs via escape sequences
 - Multiple font sizes supported
 - Designate fonts to G0/G1 character sets
@@ -671,31 +671,31 @@ cterm supports DECDLD (DEC Download) for custom character sets:
 ## Architecture
 
 ```
-cterm/
+ctrm/
 ├── crates/
-│   ├── cterm-core/      # Core terminal emulation (parser, screen, PTY)
-│   ├── cterm-ui/        # UI abstraction traits
-│   ├── cterm-app/       # Application logic (config, sessions, upgrades, crash recovery)
-│   ├── cterm-cocoa/     # Native macOS UI using AppKit/CoreGraphics
-│   ├── cterm-gtk/       # GTK4 UI implementation (Linux)
-│   ├── cterm-win32/     # Native Windows UI using Win32/Direct2D
-│   └── cterm-headless/  # Headless terminal daemon (ctermd)
+│   ├── ctrm-core/      # Core terminal emulation (parser, screen, PTY)
+│   ├── ctrm-ui/        # UI abstraction traits
+│   ├── ctrm-app/       # Application logic (config, sessions, upgrades, crash recovery)
+│   ├── ctrm-cocoa/     # Native macOS UI using AppKit/CoreGraphics
+│   ├── ctrm-gtk/       # GTK4 UI implementation (Linux)
+│   ├── ctrm-win32/     # Native Windows UI using Win32/Direct2D
+│   └── ctrm-headless/  # Headless terminal daemon (ctrmd)
 └── docs/                # Documentation
 ```
 
 The modular architecture enables:
-- **cterm-core**: Pure Rust terminal emulation, reusable in other projects
-- **cterm-ui**: UI-agnostic traits plus the deterministic split-pane layout core
-- **cterm-app**: Shared application logic between UI implementations
-- **cterm-cocoa**: Native macOS implementation using AppKit and CoreGraphics
-- **cterm-gtk**: GTK4-specific rendering and widgets (Linux)
-- **cterm-win32**: Native Windows implementation using Win32 and Direct2D
-- **cterm-headless**: Headless terminal daemon for remote access (ctermd)
+- **ctrm-core**: Pure Rust terminal emulation, reusable in other projects
+- **ctrm-ui**: UI-agnostic traits plus the deterministic split-pane layout core
+- **ctrm-app**: Shared application logic between UI implementations
+- **ctrm-cocoa**: Native macOS implementation using AppKit and CoreGraphics
+- **ctrm-gtk**: GTK4-specific rendering and widgets (Linux)
+- **ctrm-win32**: Native Windows implementation using Win32 and Direct2D
+- **ctrm-headless**: Headless terminal daemon for remote access (ctrmd)
 
 Parser, full-screen redraw, Unicode, resize, and scrollback-reflow performance
-can be measured locally with `cargo bench -p cterm-core`. The same
+can be measured locally with `cargo bench -p ctrm-core`. The same
 deterministic Criterion suite runs locally; see
-`crates/cterm-core/benches/README.md` for the local procedure.
+`crates/ctrm-core/benches/README.md` for the local procedure.
 
 ## Built-in Themes
 
@@ -730,7 +730,7 @@ Custom themes can be added as TOML files in the `themes/` configuration subdirec
 
 ## License
 
-cterm is licensed under
+ctrm is licensed under
 [FSL-1.1-ALv2](https://fsl.software/FSL-1.1-ALv2.template.md). Each version
 automatically becomes available under Apache-2.0 two years after it is made
 available.

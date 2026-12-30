@@ -1,0 +1,112 @@
+//! Upgrade receiver - handles receiving state during seamless upgrade
+//!
+//! When ctrm is started with --upgrade-state, it reads the saved state from
+//! a temp file. Since all sessions live in the ctrmd daemon, sessions survive
+//! the upgrade and just need to be reconnected.
+
+use std::path::Path;
+
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+};
+
+/// Run the upgrade receiver
+///
+/// Reads upgrade state from the given file path, reconnects to daemon
+/// sessions, and reconstructs the application with restored windows.
+pub fn run_receiver(state_path: &str) -> i32 {
+    match receive_and_start(state_path) {
+        Ok(()) => 0,
+        Err(e) => {
+            log::error!("Upgrade receiver failed: {}", e);
+            1
+        }
+    }
+}
+
+fn receive_and_start(state_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let state = ctrm_app::upgrade::receive_upgrade(Path::new(state_path))?;
+
+    log::info!(
+        "Upgrade state received: format_version={}, {} window(s)",
+        state.format_version,
+        state.windows.len()
+    );
+
+    // Log the sessions that need reconnection
+    for (i, window) in state.windows.iter().enumerate() {
+        for tab in &window.tabs {
+            if tab.panes.is_empty() {
+                if let Some(ref session_id) = tab.session_id {
+                    log::info!(
+                        "Window {} tab '{}': session_id={}",
+                        i,
+                        tab.title,
+                        session_id
+                    );
+                }
+            } else {
+                for (pane_index, pane) in tab.panes.iter().enumerate() {
+                    let Some(session_id) = pane.session_id.as_ref() else {
+                        continue;
+                    };
+                    log::info!(
+                        "Window {} tab '{}' pane {}: session_id={}",
+                        i,
+                        tab.title,
+                        pane_index,
+                        session_id
+                    );
+                }
+            }
+        }
+    }
+
+    // Load config and theme
+    let config = ctrm_app::load_config().unwrap_or_default();
+    let theme = ctrm_app::resolve_theme(&config);
+
+    // Set up DPI awareness
+    crate::dpi::setup_dpi_awareness();
+    crate::dialog_utils::init_common_controls();
+    crate::window::register_window_class()?;
+
+    // Create windows from upgrade state, reconnecting to daemon sessions
+    let mut any_created = false;
+    for window_state in &state.windows {
+        match crate::window::create_window_from_upgrade(&config, &theme, window_state) {
+            Ok(_hwnd) => {
+                any_created = true;
+                log::info!("Window restored successfully");
+            }
+            Err(e) => {
+                log::error!("Failed to create window from upgrade state: {}", e);
+            }
+        }
+    }
+
+    // Fall back to a fresh window if nothing was restored
+    if !any_created {
+        log::warn!("No windows restored from upgrade state, creating fresh window");
+        let _hwnd = crate::window::create_window(&config, &theme)?;
+    }
+
+    // Message loop
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 == 0 {
+            break;
+        }
+        if ret.0 == -1 {
+            return Err("GetMessageW error".into());
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    log::info!("ctrm (restored) exiting");
+    Ok(())
+}

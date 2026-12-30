@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Compare PTY protocol replies from cterm and foot under the same Wayland compositor.
+# Compare PTY protocol replies from ctrm and foot under the same Wayland compositor.
 
 set -euo pipefail
 
-CTERM_PATH="${1:?cterm executable is required}"
-CTERMD_PATH="${2:?ctermd executable is required}"
+CTRM_PATH="${1:?ctrm executable is required}"
+CTRMD_PATH="${2:?ctrmd executable is required}"
 PROBE_PATH="${3:?compatibility probe executable is required}"
 OUTPUT_DIR="${4:-test_output}"
 
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
-CTERM_PATH=$(realpath "$CTERM_PATH")
-CTERMD_PATH=$(realpath "$CTERMD_PATH")
+CTRM_PATH=$(realpath "$CTRM_PATH")
+CTRMD_PATH=$(realpath "$CTRMD_PATH")
 PROBE_PATH=$(realpath "$PROBE_PATH")
 
-for executable in "$CTERM_PATH" "$CTERMD_PATH" "$PROBE_PATH"; do
+for executable in "$CTRM_PATH" "$CTRMD_PATH" "$PROBE_PATH"; do
     if [ ! -x "$executable" ]; then
         printf 'ERROR: executable not found: %s\n' "$executable" >&2
         exit 1
@@ -57,7 +57,7 @@ cleanup() {
         kill "$app_pid" 2>/dev/null || true
         wait "$app_pid" 2>/dev/null || true
     fi
-    local daemon_pid_file="$ISOLATED_RUNTIME/cterm/ctermd.pid"
+    local daemon_pid_file="$ISOLATED_RUNTIME/ctrm/ctrmd.pid"
     if [ -f "$daemon_pid_file" ]; then
         local daemon_pid
         daemon_pid=$(tr -cd '0-9' < "$daemon_pid_file")
@@ -78,8 +78,8 @@ run_probe() {
         foot --config=/dev/null --window-size-chars=80x24 \
             "$PROBE_PATH" "$report" >"$stdout_log" 2>"$stderr_log" &
     else
-        PATH="$(dirname "$CTERMD_PATH"):$PATH" \
-            "$CTERM_PATH" -e "$PROBE_PATH" -- "$report" \
+        PATH="$(dirname "$CTRMD_PATH"):$PATH" \
+            "$CTRM_PATH" -e "$PROBE_PATH" -- "$report" \
             >"$stdout_log" 2>"$stderr_log" &
     fi
     app_pid=$!
@@ -110,14 +110,14 @@ run_probe() {
 }
 
 run_probe foot
-run_probe cterm
+run_probe ctrm
 
-if ! diff -u "$OUTPUT_DIR/foot.report" "$OUTPUT_DIR/cterm.report" \
+if ! diff -u "$OUTPUT_DIR/foot.report" "$OUTPUT_DIR/ctrm.report" \
     >"$OUTPUT_DIR/difference.diff"; then
-    printf 'ERROR: cterm PTY replies differ from foot\n' >&2
+    printf 'ERROR: ctrm PTY replies differ from foot\n' >&2
     cat "$OUTPUT_DIR/difference.diff" >&2
     exit 1
 fi
 
-printf 'cterm and foot produced identical PTY compatibility reports:\n'
-cat "$OUTPUT_DIR/cterm.report"
+printf 'ctrm and foot produced identical PTY compatibility reports:\n'
+cat "$OUTPUT_DIR/ctrm.report"

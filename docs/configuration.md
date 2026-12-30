@@ -1,10 +1,10 @@
 # Configuration
 
-cterm uses TOML configuration files stored in platform-specific locations:
+ctrm uses TOML configuration files stored in platform-specific locations:
 
-- **Linux**: `~/.config/cterm/`
-- **macOS**: `~/Library/Application Support/com.cterm.terminal/`
-- **Windows**: `%APPDATA%\cterm\`
+- **Linux**: `~/.config/ctrm/`
+- **macOS**: `~/Library/Application Support/com.ctrm.terminal/`
+- **Windows**: `%APPDATA%\ctrm\`
 
 ## Main Configuration (`config.toml`)
 
@@ -33,7 +33,7 @@ split_inherit_cwd = true
 scrollback_lines = 10000
 
 # What happens to a window's shells when the window closes:
-#   "keep" (default) - detach and keep every shell running in ctermd;
+#   "keep" (default) - detach and keep every shell running in ctrmd;
 #                      the next start brings them back with tabs, splits, and titles
 #   "end"            - end the window's shells on close
 # Works the same on Linux (GTK), macOS (Cocoa), and Windows (Win32).
@@ -195,7 +195,7 @@ into rows on its own is not.
 Text on screen is untrusted, so opening is limited:
 
 - Only `http`, `https` and local `file` addresses and paths that exist on the
-  machine cterm runs on are opened (a path printed by a remote session is
+  machine ctrm runs on are opened (a path printed by a remote session is
   looked up locally). The target goes to the desktop opener as one argument,
   never through a shell. A trailing `:line:column` is ignored.
 - A file is handed to the opener only if it is not executable and has a known
@@ -280,7 +280,7 @@ selection_foreground = "#c0caf5"
 
 ## Built-in Themes
 
-cterm includes several built-in themes:
+ctrm includes several built-in themes:
 
 - **Default Dark** - A simple dark theme
 - **Default Light** - A simple light theme

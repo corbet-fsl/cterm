@@ -1,6 +1,6 @@
 # Desktop notifications (OSC 9 / OSC 777 / Kitty OSC 99)
 
-Single shared model in `cterm-core::notifications`, parsed by the daemon and
+Single shared model in `ctrm-core::notifications`, parsed by the daemon and
 mirrored by every native frontend. The frontend mirror (`process_mirror` →
 `TerminalEvent::DesktopNotification`) is authoritative for delivery; the
 daemon `DesktopNotificationEvent` gRPC stream remains the original
@@ -8,7 +8,7 @@ title/body/focus/close common subset.
 
 ## Advertised capability set (single source of truth)
 
-`cterm_core::notifications::capability_reply` answers `p=?` with exactly what
+`ctrm_core::notifications::capability_reply` answers `p=?` with exactly what
 is wired — never more:
 
 ```
@@ -63,7 +63,7 @@ Per Kitty (`desktop-notifications.rst`): `w` absent/negative (default `-1`)
 defers to the OS notification service; `w=0` requests never-expire (best
 effort — the OS may still retire the banner); `w>0` is a terminal-enforced
 auto-close deadline in milliseconds. The shared model resolves this once
-(`cterm_core::notifications::expiry_policy` → `OsDefault` / `Never` /
+(`ctrm_core::notifications::expiry_policy` → `OsDefault` / `Never` /
 `After(ms)`); `w>0` behavior is unchanged.
 
 `Never` means: the terminal schedules **no** auto-close timer. The

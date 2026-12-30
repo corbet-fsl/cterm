@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-cterm is a high-performance terminal emulator written in pure Rust. It uses native AppKit/CoreGraphics on macOS and GTK4 on Linux/Windows.
+ctrm is a high-performance terminal emulator written in pure Rust. It uses native AppKit/CoreGraphics on macOS and GTK4 on Linux/Windows.
 
 ## Build Commands
 
@@ -15,14 +15,14 @@ cargo run --release                      # Build and run
 ./run.sh                                 # Quick build + run script
 
 cargo test --all                         # Run all tests (macOS)
-cargo test --workspace --exclude cterm-cocoa  # Run tests (Linux/Windows)
-cargo test -p cterm-core                 # Run tests for a specific crate
+cargo test --workspace --exclude ctrm-cocoa  # Run tests (Linux/Windows)
+cargo test -p ctrm-core                 # Run tests for a specific crate
 
 cargo fmt --all                          # Format code
 cargo fmt --all -- --check               # Check formatting
 
 cargo clippy --workspace --all-targets   # Lint (macOS)
-cargo clippy --workspace --exclude cterm-cocoa --all-targets -- -D warnings  # Lint (Linux/Windows CI)
+cargo clippy --workspace --exclude ctrm-cocoa --all-targets -- -D warnings  # Lint (Linux/Windows CI)
 ```
 
 **Linux prerequisites**: `libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev libglib2.0-dev`
@@ -31,49 +31,49 @@ cargo clippy --workspace --exclude cterm-cocoa --all-targets -- -D warnings  # L
 
 ```
 crates/
-├── cterm-core/    # Terminal emulation: VT parser, screen buffer, PTY, Sixel graphics
-├── cterm-ui/      # UI abstraction traits (TerminalView, TabBar, Window)
-├── cterm-app/     # Application logic: config, sessions, upgrades, daemon reconnect
-├── cterm-cocoa/   # macOS native UI (AppKit, CoreGraphics)
-├── cterm-gtk/     # GTK4 UI (Linux, Windows, cross-platform)
-├── cterm-client/  # gRPC client for connecting to ctermd daemon
-├── cterm-proto/   # Protobuf/gRPC service definitions
-└── cterm-headless/# ctermd daemon: owns PTYs, sessions survive UI restarts
+├── ctrm-core/    # Terminal emulation: VT parser, screen buffer, PTY, Sixel graphics
+├── ctrm-ui/      # UI abstraction traits (TerminalView, TabBar, Window)
+├── ctrm-app/     # Application logic: config, sessions, upgrades, daemon reconnect
+├── ctrm-cocoa/   # macOS native UI (AppKit, CoreGraphics)
+├── ctrm-gtk/     # GTK4 UI (Linux, Windows, cross-platform)
+├── ctrm-client/  # gRPC client for connecting to ctrmd daemon
+├── ctrm-proto/   # Protobuf/gRPC service definitions
+└── ctrm-headless/# ctrmd daemon: owns PTYs, sessions survive UI restarts
 ```
 
 ### Core Data Flow
 
-1. `ctermd` daemon owns PTY sessions; `cterm` UI connects via gRPC
+1. `ctrmd` daemon owns PTY sessions; `ctrm` UI connects via gRPC
 2. PTY data → daemon → gRPC stream → client `vte` parser → Screen buffer → UI renderer
 3. User input → UI events → gRPC write → daemon → PTY
 
 ### Key Abstractions
 
-- **Terminal** (`cterm-core/term.rs`): High-level API combining Screen, Parser, and PTY
-- **Screen** (`cterm-core/screen.rs`): Display buffer with scrollback, selections, inline images
-- **Grid** (`cterm-core/grid.rs`): Efficient cell storage with attributes and hyperlinks
-- **Parser** (`cterm-core/parser.rs`): ANSI/VT sequence handling via `vte` crate
-- **Config** (`cterm-app/config.rs`): TOML configuration parsing
+- **Terminal** (`ctrm-core/term.rs`): High-level API combining Screen, Parser, and PTY
+- **Screen** (`ctrm-core/screen.rs`): Display buffer with scrollback, selections, inline images
+- **Grid** (`ctrm-core/grid.rs`): Efficient cell storage with attributes and hyperlinks
+- **Parser** (`ctrm-core/parser.rs`): ANSI/VT sequence handling via `vte` crate
+- **Config** (`ctrm-app/config.rs`): TOML configuration parsing
 
 ### Platform-Specific Code
 
-- `cterm-cocoa`: Uses `objc2-app-kit` for native macOS rendering
-- `cterm-gtk`: Uses `gtk4`, `cairo-rs` for cross-platform rendering
-- Conditional compilation separates platform code; cterm-cocoa is excluded on non-macOS builds
+- `ctrm-cocoa`: Uses `objc2-app-kit` for native macOS rendering
+- `ctrm-gtk`: Uses `gtk4`, `cairo-rs` for cross-platform rendering
+- Conditional compilation separates platform code; ctrm-cocoa is excluded on non-macOS builds
 
 ### Special Features
 
-- **Daemon Architecture**: `ctermd` owns all PTYs; sessions survive cterm UI restarts/upgrades
-- **Seamless Upgrades** (`cterm-app/upgrade/`): Save window layout to temp file, spawn new binary, reconnect to daemon sessions
+- **Daemon Architecture**: `ctrmd` owns all PTYs; sessions survive ctrm UI restarts/upgrades
+- **Seamless Upgrades** (`ctrm-app/upgrade/`): Save window layout to temp file, spawn new binary, reconnect to daemon sessions
 - **Graphics**: Sixel (`sixel.rs`), iTerm2 OSC 1337 (`iterm2.rs`), DRCS soft fonts (`drcs.rs`)
 - **Streaming Files** (`streaming_file.rs`): Large file transfers spill to disk above 1MB
 
 ## Configuration
 
 Config locations:
-- macOS: `~/Library/Application Support/com.cterm.terminal/`
-- Linux: `~/.config/cterm/`
-- Windows: `%APPDATA%\cterm\`
+- macOS: `~/Library/Application Support/com.ctrm.terminal/`
+- Linux: `~/.config/ctrm/`
+- Windows: `%APPDATA%\ctrm\`
 
 Files: `config.toml`, `sticky_tabs.toml`, `themes/*.toml`
 

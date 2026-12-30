@@ -1,6 +1,6 @@
 # Command plugin architecture
 
-cterm's plugin work currently provides a fail-closed package and ABI
+ctrm's plugin work currently provides a fail-closed package and ABI
 foundation, an isolated one-shot runner, an application-side broker,
 deterministic package discovery, bounded machine-local grant persistence, and
 a frontend-neutral authorization/execution bridge. GTK/Wayland, Cocoa, and
@@ -17,7 +17,7 @@ manifest-controlled entrypoint and no downloader.
 
 ```text
 <platform-local-data>/plugins/io.example.split/
-  cterm-plugin.toml
+  ctrm-plugin.toml
   plugin.wasm
 ```
 
@@ -33,11 +33,11 @@ id = "split-right"
 title = "Split Right"
 
 [capabilities.invoke-actions]
-allow = ["cterm:split-pane"]
+allow = ["ctrm:split-pane"]
 ```
 
 Plugin IDs are portable lowercase reverse-DNS identifiers. Command IDs are
-portable lowercase slugs and appear to cterm as
+portable lowercase slugs and appear to ctrm as
 `plugin:<plugin-id>/<command-id>`. Manifests reject unknown fields, duplicate
 commands or scopes, wildcard scopes, unsupported versions, oversized files,
 invalid WebAssembly modules, and paths escaping the package directory.
@@ -46,11 +46,11 @@ invalid WebAssembly modules, and paths escaping the package directory.
 
 The guest ABI is a small, versioned protobuf request/response exchange. One
 request invokes one declared command; the response may request at most 32
-exact `cterm:*` built-in actions and return bounded diagnostics. It cannot
+exact `ctrm:*` built-in actions and return bounded diagnostics. It cannot
 request plugin recursion, raw terminal writes, terminal contents, filesystem,
 network, environment, daemon, or native UI access.
 
-The ABI is intentionally independent of cterm's Rust UI enum layout. The
+The ABI is intentionally independent of ctrm's Rust UI enum layout. The
 application broker verifies each wire action against the exact manifest and
 grant. The shared application runtime then converts it to the same typed
 action used by shortcuts; unknown actions and parameter-kind mismatches are
@@ -59,12 +59,12 @@ menus, approval, and execution.
 
 ## Package identity and grants
 
-cterm computes the package identity over the exact manifest and module bytes
+ctrm computes the package identity over the exact manifest and module bytes
 it loaded:
 
 ```text
 SHA256(
-  "cterm-plugin-package-v1\0" ||
+  "ctrm-plugin-package-v1\0" ||
   manifest_length || manifest_bytes ||
   module_length || module_bytes
 )
@@ -72,7 +72,7 @@ SHA256(
 
 The loaded module bytes remain in memory between validation and execution so
 authorization cannot be separated from the content that was checked. Local
-grants bind a plugin ID and this digest to an exact set of allowed `cterm:*`
+grants bind a plugin ID and this digest to an exact set of allowed `ctrm:*`
 actions. Changing either file invalidates the old grant automatically.
 
 Package size limits are enforced from file metadata before allocation and
@@ -82,7 +82,7 @@ growth cannot bypass the in-memory bounds.
 
 Grants are machine-local integrity decisions. They are stored as a bounded
 `plugin-grants.toml` in the platform local-data directory using a
-same-directory atomic replacement, outside cterm's Git-synchronized
+same-directory atomic replacement, outside ctrm's Git-synchronized
 configuration. On Unix the file is mode `0600`, and the file plus its parent
 directory are synced before success is reported. Failed serialization,
 validation, or replacement does not mutate the live in-memory grant store.
@@ -124,13 +124,13 @@ content-change warning in native dialogs. Declining does not write a grant.
 Execution uses a dedicated worker thread and a short-lived Tokio runtime. Only
 the validated result crosses back onto the native main thread: GLib dispatch
 on GTK, the main Grand Central Dispatch queue on Cocoa, and a private window
-message on Win32. Diagnostics and bounded host stderr go to cterm's log; typed
+message on Win32. Diagnostics and bounded host stderr go to ctrm's log; typed
 actions go through the same managed-mode and native policy checks as shortcuts
 and menus.
 
 ## Application broker
 
-`cterm-app` resolves the canonical `cterm-plugin-host` sibling next to the
+`ctrm-app` resolves the canonical `ctrm-plugin-host` sibling next to the
 canonical application executable; it never searches `PATH`. A plugin package
 must resolve as the exact named direct child of one canonical plugin root, so
 package-directory symlinks cannot redirect execution elsewhere.
@@ -152,13 +152,13 @@ platform FFI.
 
 ## Runner boundary
 
-`cterm-plugin-host` is a separate, package-relative sibling executable. It
+`ctrm-plugin-host` is a separate, package-relative sibling executable. It
 accepts exactly one framed request and exits, and creates a fresh Wasmi 1.1
 engine, WASIp1 context, and store for that request. Before compilation it
 reloads the fixed package files and verifies their digest against the digest
 supplied by the broker. The guest gets only bounded stdin/stdout/stderr,
 one fixed argv entry, an empty environment, and no preopened directory or
-cterm-specific import.
+ctrm-specific import.
 
 Each store has fuel metering, Wasmi's strict compile limits, a 16 MiB memory
 ceiling, at most one memory, instance, and table, bounded table and interpreter
