@@ -9,6 +9,8 @@ is omitted for readability.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 ### Added
 
 - Unified `[general] on_window_close` setting (`"keep"` default, `"end"`)
