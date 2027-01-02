@@ -693,7 +693,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-stream",
  "toml 1.2.3+spec-1.1.0",
@@ -714,7 +714,7 @@ dependencies = [
  "libc",
  "log",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -748,7 +748,7 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-user-notifications",
  "parking_lot",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-stream",
  "uuid",
@@ -780,7 +780,7 @@ dependencies = [
  "shared_memory",
  "smol_str",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
@@ -840,7 +840,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -859,7 +859,7 @@ dependencies = [
  "serde",
  "sha2",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "toml 1.2.3+spec-1.1.0",
 ]
 
@@ -871,7 +871,7 @@ dependencies = [
  "clap",
  "ctrm-plugin-api",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "wasmi",
  "wasmi_wasi",
  "wat",
@@ -902,7 +902,7 @@ dependencies = [
  "bitflags 2.13.4",
  "ctrm-core",
  "serde",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tiny-skia",
 ]
 
@@ -2882,9 +2882,9 @@ dependencies = [
 
 [[package]]
 name = "purecrypto"
-version = "0.10.9"
+version = "0.10.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b731129add2ff5c383543ad98bbd081c58c71df3debb0bfa3ca8e27b7ffa5102"
+checksum = "f00164cc58e010a4447dd35d77d73654b17becb29915fa0213a49655c2bc690a"
 dependencies = [
  "cacrt",
  "compcol 0.8.3",
@@ -2994,7 +2994,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -3424,11 +3424,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.30"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
- "thiserror-impl 2.0.30",
+ "thiserror-impl 2.0.32",
 ]
 
 [[package]]
@@ -3444,9 +3444,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.30"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3886,7 +3886,7 @@ dependencies = [
  "log",
  "rustix 1.1.7",
  "system-interface",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tracing",
  "wiggle",
  "windows-sys 0.60.2",
@@ -4084,7 +4084,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitflags 2.13.4",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tracing",
  "wiggle-macro",
 ]
